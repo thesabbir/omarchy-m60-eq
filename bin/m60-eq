@@ -1,0 +1,456 @@
+#!/usr/bin/env bash
+# m60-eq: software EQ for the EDIFIER M60 (PipeWire filter-chain sink "M60 EQ").
+#
+#   m60-eq                     show bands and current gains
+#   m60-eq preset NAME         flat bass warm vocal bright rock edm movie night custom
+#                              (custom = your last hand-made curve, kept while you try presets)
+#   m60-eq set BAND DB         BAND = sub bass mid presence treble (or 1-5), DB = -12..12
+#   m60-eq BAND [DB|+N|-N]     shortcut, e.g. `m60-eq bass +2`, `m60-eq treble -1.5`
+#   m60-eq gains A B C D E     set all five bands at once
+#   m60-eq on|off|toggle       bypass the EQ (keeps your settings)
+#   m60-eq loudness [on|off|toggle|PCT]
+#                              volume-following bass/treble lift; PCT = strength 0-100
+#   m60-eq json                state for the bar widget
+#   m60-eq stats               signal-path details (rates, formats, latency) as JSON
+#   m60-eq default             make "M60 EQ" the default output
+#
+# Changes apply live and are written to the PipeWire config so they survive
+# restarts. The preamp is cut by the curve's real peak, so boosts never clip.
+# Loudness boosts need no preamp: the sink volume is applied before the EQ and
+# the lift is always smaller than the volume cut, so it can't clip either.
+set -euo pipefail
+
+# The M60's own output is given a media class that no sound menu lists
+# (~/.config/wireplumber/wireplumber.conf.d/50-tidy-audio.conf), so the speaker
+# appears once: as the EQ, which `m60-eq _link` wires to it. The unit is bound
+# to the USB device, so it restarts and rewires when the M60 comes back.
+SPEAKER=${M60_EQ_SPEAKER:-alsa_output.usb-bestechnic_EDIFIER_M60_20160406.1-00.analog-stereo}
+# The omarchy_speaker_tuning prefix makes the Omarchy sound menu treat this as
+# speaker processing: it keeps the EQ's own stream out of the app list, and the
+# volume keys/slider follow it down to the M60 itself.
+SINK=omarchy_speaker_tuning_m60_eq
+CONF=$HOME/.config/m60-eq/m60-eq.conf
+UNIT=m60-eq.service
+STATE_DIR=$HOME/.local/state/m60-eq
+
+# Bands, tuned for the M60's 3.5" woofers (rated down to ~55 Hz): the low band
+# is a peak rather than a shelf, so a bass boost doesn't push the woofers
+# below what they can play and waste headroom.
+NAMES=(sub bass mid presence treble)
+TYPES=(peaking peaking peaking peaking highshelf)
+FREQS=(60 150 1000 3000 10000)
+QS=(0.8 0.9 0.9 1.0 0.707)
+
+# "custom" is the last curve set by hand (band edits, drags), saved apart so
+# trying a preset never loses it.
+PRESET_ORDER=(flat bass warm vocal bright rock edm movie night custom)
+declare -A PRESETS=(
+  [flat]="0 0 0 0 0"
+  [bass]="4 2 0 0 0"
+  [warm]="2 2 0 -1.5 -2"
+  [vocal]="-1.5 -1 1.5 2.5 0"
+  [bright]="0 -1 0 1.5 3"
+  [rock]="3 1 -1.5 0.5 2.5"
+  [edm]="4.5 2 -1 0 2"
+  [movie]="3 1.5 -0.5 2 1"
+  [night]="-3 -1.5 0 1 -1"
+)
+
+# Loudness compensation: at low volume the ear loses bass (and a little
+# treble) faster than mids (ISO 226). Below 100% volume, a low shelf and a high
+# shelf lift by a share of the volume cut: at full strength 0.35 dB of bass and
+# 0.1 dB of treble per dB of cut (the gap between the 40 and 80 phon contours
+# at ~100 Hz and ~10 kHz), capped. 100% volume is taken as the reference level.
+LOUD_NAMES=(lbass ltreble)
+LOUD_TYPES=(lowshelf highshelf)
+LOUD_FREQS=(100 10000)
+LOUD_QS=(0.6 0.707)
+LOUD_SLOPE=(0.35 0.1)
+LOUD_MAX=(8 3)
+
+load() {
+  G=(0 0 0 0 0); ON=1; LOUD=0; LOUD_PCT=70
+  [[ -r $STATE_DIR/gains ]] && read -r -a G <"$STATE_DIR/gains" || true
+  [[ -r $STATE_DIR/enabled ]] && ON=$(<"$STATE_DIR/enabled") || true
+  [[ -r $STATE_DIR/loudness ]] && read -r LOUD LOUD_PCT <"$STATE_DIR/loudness" || true
+  LOUD_PCT=${LOUD_PCT:-70}
+  PRESETS[custom]="0 0 0 0 0"
+  if [[ -r $STATE_DIR/custom ]]; then
+    PRESETS[custom]=$(<"$STATE_DIR/custom")
+  elif [[ $(preset_name) == custom ]]; then
+    keep_custom   # first run: the curve in use is the custom one
+  fi
+}
+# Remember a hand-made curve as "custom".
+keep_custom() { mkdir -p "$STATE_DIR"; PRESETS[custom]="${G[*]}"; echo "${G[*]}" >"$STATE_DIR/custom"; }
+# Gains actually applied: the saved curve, or flat while bypassed.
+effective() { if [[ $ON == 1 ]]; then E=("${G[@]}"); else E=(0 0 0 0 0); fi; }
+
+# Volume cut ahead of the EQ in dB (0 at 100%, positive below): the EQ sink's
+# own volume, plus BT Sub's while it's on (it then holds the listening volume
+# and feeds the EQ at 100%).
+volume_cut() {
+  awk -v a="$(sink_cut "$SINK")" -v b="$(sink_cut bt_sub)" 'BEGIN { printf "%.2f", a + b }'
+}
+sink_cut() {
+  pactl get-sink-volume "$1" 2>/dev/null | awk '
+    { for (i = 1; i < NF; i++) if ($(i + 1) == "dB") { v = $i; break } }
+    v != "" { exit }
+    END { if (v == "") v = 0; if (v == "-inf") v = -200; c = (v < 0 ? -v : 0); printf "%.2f", c }'
+}
+# Loudness gains for the current volume, as "BASS TREBLE" (0 0 when off).
+loud_gains() {
+  if [[ $ON != 1 || $LOUD != 1 ]]; then echo "0 0"; return; fi
+  awk -v c="$(volume_cut)" -v p="$LOUD_PCT" -v s="${LOUD_SLOPE[*]}" -v m="${LOUD_MAX[*]}" '
+    BEGIN { split(s, S, " "); split(m, M, " ")
+      for (i = 1; i <= 2; i++) { g = c * S[i] * p / 100; if (g > M[i]) g = M[i]; printf "%s%.1f", (i > 1 ? " " : ""), g } }'
+}
+
+# Peak of the combined response (same RBJ biquads PipeWire uses), as a cut.
+preamp() {
+  awk -v t="${TYPES[*]}" -v f="${FREQS[*]}" -v q="${QS[*]}" -v g="${E[*]}" '
+    function mag(type, f0, Q, db, w,   A, w0, al, k, s, b0, b1, b2, a0, a1, a2, br, bi, ar, ai) {
+      A = 10 ^ (db / 40); w0 = 2 * 3.141592653589793 * f0 / 48000
+      al = sin(w0) / (2 * Q); k = cos(w0); s = 2 * sqrt(A) * al
+      if (type == "peaking") { b0 = 1 + al * A; b1 = -2 * k; b2 = 1 - al * A; a0 = 1 + al / A; a1 = -2 * k; a2 = 1 - al / A }
+      else { b0 = A * ((A + 1) + (A - 1) * k + s); b1 = -2 * A * ((A - 1) + (A + 1) * k); b2 = A * ((A + 1) + (A - 1) * k - s)
+             a0 = (A + 1) - (A - 1) * k + s; a1 = 2 * ((A - 1) - (A + 1) * k); a2 = (A + 1) - (A - 1) * k - s }
+      br = b0 + b1 * cos(w) + b2 * cos(2 * w); bi = -(b1 * sin(w) + b2 * sin(2 * w))
+      ar = a0 + a1 * cos(w) + a2 * cos(2 * w); ai = -(a1 * sin(w) + a2 * sin(2 * w))
+      return 10 * log((br * br + bi * bi) / (ar * ar + ai * ai)) / log(10)
+    }
+    BEGIN {
+      n = split(t, T, " "); split(f, F, " "); split(q, Q, " "); split(g, G, " "); peak = 0
+      for (i = 0; i <= 300; i++) {
+        hz = 20 * 1000 ^ (i / 300); w = 2 * 3.141592653589793 * hz / 48000; sum = 0
+        for (j = 1; j <= n; j++) if (G[j] + 0 != 0) sum += mag(T[j], F[j], Q[j], G[j], w)
+        if (sum > peak) peak = sum
+      }
+      printf "%.2f", -peak
+    }'
+}
+mult() { awk -v d="$1" 'BEGIN{printf "%.6f", 10^(d/20)}'; }
+
+preset_name() {
+  local p; read -r -a cur <<<"$(printf '%g ' "${G[@]}")"
+  for p in "${PRESET_ORDER[@]}"; do
+    [[ -n ${PRESETS[$p]:-} ]] || continue
+    read -r -a want <<<"$(printf '%g ' ${PRESETS[$p]})"
+    [[ ${cur[*]} == "${want[*]}" ]] && { echo "$p"; return; }
+  done
+  echo custom
+}
+
+save() {
+  mkdir -p "${CONF%/*}" "$STATE_DIR"
+  echo "${G[*]}" >"$STATE_DIR/gains"
+  echo "$ON" >"$STATE_DIR/enabled"
+  echo "$LOUD $LOUD_PCT" >"$STATE_DIR/loudness"
+  effective
+  local nodes="" links="" prev=pre i L
+  for i in "${!NAMES[@]}"; do
+    nodes+="          { type = builtin name = ${NAMES[i]} label = bq_${TYPES[i]} control = { \"Freq\" = ${FREQS[i]} \"Q\" = ${QS[i]} \"Gain\" = ${E[i]} } }"$'\n'
+    links+="          { output = \"$prev:Out\" input = \"${NAMES[i]}:In\" }"$'\n'
+    prev=${NAMES[i]}
+  done
+  read -r -a L <<<"$(loud_gains)"
+  for i in "${!LOUD_NAMES[@]}"; do
+    nodes+="          { type = builtin name = ${LOUD_NAMES[i]} label = bq_${LOUD_TYPES[i]} control = { \"Freq\" = ${LOUD_FREQS[i]} \"Q\" = ${LOUD_QS[i]} \"Gain\" = ${L[i]} } }"$'\n'
+    links+="          { output = \"$prev:Out\" input = \"${LOUD_NAMES[i]}:In\" }"$'\n'
+    prev=${LOUD_NAMES[i]}
+  done
+  cat >"$CONF" <<EOF
+# Generated by m60-eq; edit with \`m60-eq\`, not by hand.
+# Runs as its own process (m60-eq.service) so it can reload without
+# restarting PipeWire.
+context.properties = { log.level = 0 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+  { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-filter-chain
+    args = {
+      node.description = "Edifier M60"
+      media.name = "Edifier M60 EQ"
+      filter.graph = {
+        nodes = [
+          { type = builtin name = pre label = linear control = { "Mult" = $(mult "$(preamp)") } }
+${nodes}        ]
+        links = [
+${links}        ]
+      }
+      audio.channels = 2
+      audio.position = [ FL FR ]
+      capture.props = {
+        node.name = "$SINK"
+        node.nick = "Edifier M60"
+        media.class = "Audio/Sink"
+        m60eq.service = true
+        resample.quality = 10
+      }
+      playback.props = {
+        node.name = "${SINK}_output"
+        node.description = "Edifier M60 EQ output"
+        node.passive = true
+        resample.quality = 10
+        node.autoconnect = false   # wired to the speaker by \`m60-eq _link\`
+      }
+    }
+  }
+]
+EOF
+}
+
+node_id() {
+  pw-dump 2>/dev/null | jq -r --arg n "$SINK" '[.[] | select(.type == "PipeWire:Interface:Node")
+    | select(.info.props["node.name"] == $n and .info.props["m60eq.service"] == true) | .id] | first // empty'
+}
+
+apply_live() {
+  local id; id=$(node_id)
+  [[ -n $id ]] || { systemctl --user restart "$UNIT"; return; }
+  local params="\"pre:Mult\" $(mult "$(preamp)")" i
+  for i in "${!NAMES[@]}"; do
+    params+=" \"${NAMES[i]}:Gain\" ${E[i]}"
+  done
+  params+=" $(loud_params)"
+  pw-cli s "$id" Props "{ params = [ $params ] }" >/dev/null
+}
+
+loud_params() {
+  local L i out=""
+  read -r -a L <<<"$(loud_gains)"
+  for i in "${!LOUD_NAMES[@]}"; do out+="\"${LOUD_NAMES[i]}:Gain\" ${L[i]} "; done
+  echo "$out"
+}
+
+# Service helper: follow the sink volume and retune the loudness shelves.
+# Volume changes arrive as pulse "change on sink" events; bursts (scrolling)
+# are coalesced, and only changed gains are sent.
+LW_ID="" LW_LAST=""
+loud_apply() {
+  local now
+  load
+  now=$(loud_gains)
+  [[ $now == "$LW_LAST" ]] && return 0
+  [[ -n $LW_ID ]] || LW_ID=$(node_id || true)
+  [[ -n $LW_ID ]] || return 0
+  if pw-cli s "$LW_ID" Props "{ params = [ $(loud_params) ] }" >/dev/null 2>&1; then LW_LAST=$now; else LW_ID=""; fi
+}
+loud_watch() {
+  local line
+  while true; do
+    # The EQ node may be new (service start, reload): resync before waiting.
+    LW_ID="" LW_LAST=""
+    sleep 1; loud_apply
+    pactl subscribe 2>/dev/null | while read -r line; do
+      [[ $line == *"on sink #"* || $line == *"on server"* ]] || continue
+      while read -r -t 0.05 line; do :; done
+      loud_apply
+    done
+    sleep 2
+  done
+}
+
+# Band types/frequencies can't change live: reload the EQ process when they do.
+layout() { echo "${TYPES[*]}|${FREQS[*]}|${QS[*]}|${LOUD_TYPES[*]}|${LOUD_FREQS[*]}|${LOUD_QS[*]}"; }
+# WirePlumber does not set up ports for a node whose class it doesn't manage,
+# so give the speaker its stereo ports, then link the EQ output to it.
+ensure_links() {
+  local links spk
+  pw-link -o 2>/dev/null | grep -q "^${SINK}_output:output_FR$" || return 0
+  if ! pw-link -i 2>/dev/null | grep -q "^${SPEAKER}:playback_FR$"; then
+    spk=$(pw-dump 2>/dev/null | jq -r --arg n "$SPEAKER" '[.[] | select(.type == "PipeWire:Interface:Node" and .info.props["node.name"] == $n) | .id] | first // empty')
+    [[ -n $spk ]] || return 0
+    local rate; rate=$(pw-metadata -n settings 0 clock.rate 2>/dev/null | sed -n "s/.*value:'\([0-9]*\)'.*/\1/p"); rate=${rate:-48000}
+    pw-cli s "$spk" PortConfig "{ direction: Input, mode: dsp, monitor: false, control: false, format: { mediaType: audio, mediaSubtype: raw, format: F32P, rate: $rate, channels: 2, position: [ FL, FR ] } }" >/dev/null 2>&1
+    sleep 0.3
+    pw-link -i 2>/dev/null | grep -q "^${SPEAKER}:playback_FR$" || return 0
+  fi
+  links=$(pw-link -l 2>/dev/null) || return 0
+  local ch
+  for ch in FL FR; do
+    awk -v o="${SINK}_output:output_$ch" -v i="${SPEAKER}:playback_$ch" \
+      '$0 == o {f=1; next} /^[^ ]/ {f=0} f && index($0, "|-> " i) {found=1} END {exit !found}' <<<"$links" ||
+      pw-link "${SINK}_output:output_$ch" "${SPEAKER}:playback_$ch" 2>/dev/null || true
+  done
+}
+
+commit() {
+  save
+  if [[ $(cat "$STATE_DIR/layout" 2>/dev/null) != "$(layout)" ]] || ! systemctl --user -q is-active "$UNIT"; then
+    layout >"$STATE_DIR/layout"
+    systemctl --user restart "$UNIT"
+  else
+    apply_live
+  fi
+}
+
+hz() { awk -v f="$1" 'BEGIN{ if (f >= 1000) printf "%g kHz", f/1000; else printf "%g Hz", f }'; }
+
+show() {
+  local i
+  effective
+  [[ $ON == 1 ]] || echo "EQ is OFF (bypassed); settings below are kept."
+  for i in "${!NAMES[@]}"; do
+    printf '%-9s %-15s %+5.1f dB\n' "${NAMES[i]}" "$(hz "${FREQS[i]}")$([[ ${TYPES[i]} == highshelf ]] && echo ' shelf')" "${G[i]}"
+  done
+  printf '%-9s %-15s %+5.1f dB\n' preamp "(auto)" "$(preamp)"
+  echo "preset: $(preset_name)"
+  local L; read -r -a L <<<"$(loud_gains)"
+  if [[ $LOUD == 1 ]]; then
+    printf 'loudness  on, strength %s%%: now bass %+.1f dB, treble %+.1f dB (volume -%s dB)\n' "$LOUD_PCT" "${L[0]}" "${L[1]}" "$(volume_cut)"
+  else
+    echo "loudness  off"
+  fi
+}
+
+json() {
+  local i sep=""
+  printf '{"enabled":%s,"preset":"%s","bands":[' "$([[ $ON == 1 ]] && echo true || echo false)" "$(preset_name)"
+  for i in "${!NAMES[@]}"; do
+    printf '%s{"name":"%s","type":"%s","freq":%s,"q":%s,"gain":%s}' "$sep" "${NAMES[i]}" "${TYPES[i]}" "${FREQS[i]}" "${QS[i]}" "$(printf %g "${G[i]}")"
+    sep=,
+  done
+  printf '],"presets":["%s"' "${PRESET_ORDER[0]}"
+  for i in "${PRESET_ORDER[@]:1}"; do printf ',"%s"' "$i"; done
+  local L; read -r -a L <<<"$(loud_gains)"
+  printf '],"loudness":{"enabled":%s,"strength":%s,"bass":%s,"treble":%s}}\n' \
+    "$([[ $LOUD == 1 ]] && echo true || echo false)" "$LOUD_PCT" "${L[0]}" "${L[1]}"
+}
+
+# Resampler quality of the node named $1 (the app stream that gets resampled).
+resample_quality() {
+  local id
+  [[ -n $1 ]] || return 0
+  id=$(pw-dump 2>/dev/null | jq -r --arg n "$1" 'first(.[] | select(.type == "PipeWire:Interface:Node" and .info.props["node.name"] == $n) | .id) // empty')
+  [[ -n $id ]] && pw-cli e "$id" Props 2>/dev/null | awk '/"resample.quality"/ {getline; print $2; exit}'
+}
+
+# Signal-path details for the widget: what's playing into the EQ and at what
+# rate/format, the graph clock, and what the M60 is being sent over USB.
+stats() {
+  local card top links feeds="[]" name row
+  card=$(grep -lx M60 /proc/asound/card*/id 2>/dev/null | head -1 | xargs -r dirname)
+  top=$(timeout 3 pw-top -b -n 2 2>/dev/null | awk '/^S +ID/ {n++; next} n == 2 { for (i = 1; i <= NF; i++) if ($i == "+" || $i == "=") $i = ""; $0 = $0; $1 = $1; print }')
+  links=$(pw-link -l 2>/dev/null)
+  # Apps feeding the EQ (or BT Sub, which feeds the EQ).
+  while read -r name; do
+    [[ -n $name ]] || continue
+    row=$(awk -v n="$name" '$NF == n && $2 ~ /^[0-9]+$/' <<<"$top" | head -1)
+    feeds=$(jq -c --arg n "$name" --arg f "$(awk '{print $(NF-3)}' <<<"$row")" --arg r "$(awk '{print $(NF-1)}' <<<"$row")" \
+      '. + [{name: $n, format: $f, rate: ($r | tonumber? // 0)}]' <<<"$feeds")
+  done < <(awk -v a="$SINK:playback_" -v b="bt_sub:playback_" '
+      /^[^ ]/ {port = $0; next}
+      index($0, "|-> " a) || index($0, "|-> " b) { split(port, p, ":"); print p[1] }' <<<"$links" |
+    grep -vE "^(${SINK}|bt_sub|btsub)" | sort -u)
+  local spk; spk=$(awk -v n="$SPEAKER" '$NF == n' <<<"$top" | head -1)
+  local bt; bt=$(pw-dump 2>/dev/null | jq -c '[.[] | select(.type == "PipeWire:Interface:Node") | .info.props
+      | select((.["node.name"] // "") | startswith("bluez_output."))
+      | {name: (.["node.description"] // .["node.name"]), codec: (.["api.bluez5.codec"] // "")}] | first // null')
+  local bt_on=false; systemctl --user -q is-active bt-sub 2>/dev/null && bt_on=true
+  jq -n -c \
+    --argjson feeds "$feeds" \
+    --arg quantum "$(awk '{print $3}' <<<"$spk")" --arg grate "$(awk '{print $4}' <<<"$spk")" \
+    --arg xruns "$(awk '{print $9}' <<<"$spk")" --arg busy "$(awk '{print $8}' <<<"$spk")" \
+    --arg usb "$( [[ -n $card ]] && head -1 "$card/stream0" | sed -n 's/.*, \([a-z]* speed\).*/\1/p')" \
+    --arg hw "$( [[ -n $card ]] && cat "$card/pcm0p/sub0/hw_params" 2>/dev/null)" \
+    --arg resq "$(resample_quality "$(jq -r '.[0].name // empty' <<<"$feeds")")" \
+    --arg preamp "$(effective; preamp)" \
+    --arg loud "$(loud_gains)" --arg cut "$(volume_cut)" \
+    --argjson bt "$bt" --argjson bton "$bt_on" \
+    --arg delay "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/bt-sub/delay" 2>/dev/null)" \
+    --arg xo "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/bt-sub/crossover" 2>/dev/null)" '
+    def kv: [splits("\n") | select(contains(": ")) | capture("^(?<k>[a-z_]+): (?<v>.*)$") | {key: .k, value: .v}] | from_entries;
+    def num: tonumber? // 0;
+    ($hw | if . == "" or . == "closed" then {} else kv end) as $h
+    | {
+        feeds: $feeds,
+        graph: { rate: ($grate | num), quantum: ($quantum | num), xruns: ($xruns | num), load: ($busy | num) },
+        device: { name: "Edifier M60", link: ("USB " + $usb), open: ($h.format != null),
+                  format: ($h.format // ""), rate: (($h.rate // "0") | split(" ")[0] | num),
+                  channels: (($h.channels // "0") | num), period: (($h.period_size // "0") | num),
+                  buffer: (($h.buffer_size // "0") | num) },
+        dsp: { precision: "32-bit float", filters: 7, preamp: ($preamp | num),
+               loudness: ($loud | split(" ") | map(num)), volume_cut: ($cut | num),
+               resampler: ($resq | num) },
+        btsub: (if $bt == null then null else ($bt + { on: $bton, delay: ($delay | num), crossover: ($xo | num) }) end)
+      }'
+}
+
+band_index() {
+  local b=$1 i
+  [[ $b =~ ^[1-5]$ ]] && { echo $((b - 1)); return; }
+  for i in "${!NAMES[@]}"; do [[ ${NAMES[i]} == "$b" ]] && { echo "$i"; return; }; done
+  return 1
+}
+
+clamp() {
+  [[ $1 =~ ^[+-]?[0-9]*\.?[0-9]+$ ]] || { echo "Not a number: $1" >&2; exit 1; }
+  awk -v x="$1" 'BEGIN{if(x>12)x=12; if(x<-12)x=-12; x=int(x*10+(x<0?-0.5:0.5))/10; printf "%g", x}'
+}
+
+set_band() {
+  local i=$1 v=$2
+  [[ $v == [+-]* && $3 == rel ]] && v=$(awk -v a="${G[i]}" -v b="$(clamp "$v")" 'BEGIN{print a+b}')
+  G[i]=$(clamp "$v")
+}
+
+usage() { sed -n '2,/^set /{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; }
+
+load
+case ${1:-} in
+  "" | status) show ;;
+  json) json ;;
+  get) echo "$ON $(preset_name) ${G[*]}" ;;
+  preset)
+    [[ -n ${2:-} && -n ${PRESETS[${2:-}]:-} ]] || { echo "Presets: ${PRESET_ORDER[*]}" >&2; exit 1; }
+    read -r -a G <<<"${PRESETS[$2]}"; ON=1; commit; show ;;
+  set)
+    i=$(band_index "${2:-}") || { echo "Bands: ${NAMES[*]}" >&2; exit 1; }
+    set_band "$i" "${3:?dB value required}" abs; keep_custom; commit; show ;;
+  gains)
+    (($# == 6)) || { echo "Usage: m60-eq gains A B C D E" >&2; exit 1; }
+    for i in 0 1 2 3 4; do G[i]=$(clamp "${*:i+2:1}"); done; keep_custom; commit ;;
+  stats) stats ;;
+  on) ON=1; commit ;;
+  off) ON=0; commit ;;
+  toggle) ON=$((1 - ON)); commit; [[ $ON == 1 ]] && echo "EQ on" || echo "EQ off" ;;
+  loudness)
+    case ${2:-} in
+      "") ;;
+      on) LOUD=1 ;;
+      off) LOUD=0 ;;
+      toggle) LOUD=$((1 - LOUD)) ;;
+      *)
+        [[ $2 =~ ^[0-9]+%?$ ]] || { echo "Usage: m60-eq loudness [on|off|toggle|0-100]" >&2; exit 1; }
+        LOUD_PCT=${2%\%}; ((LOUD_PCT <= 100)) || LOUD_PCT=100; LOUD=1 ;;
+    esac
+    [[ -z ${2:-} ]] || commit
+    show | tail -1 ;;
+  default)
+    id=$(node_id); [[ -n $id ]] || { echo "\"M60 EQ\" isn't loaded" >&2; exit 1; }
+    wpctl set-default "$id" && echo "Default output: Edifier M60 (EQ)" ;;
+  install) save; layout >"$STATE_DIR/layout"; systemctl --user enable "$UNIT" ;;
+  reload) systemctl --user restart "$UNIT" ;;
+  _run)
+    # Service main process: host the EQ and keep it wired to the speaker, also
+    # after WirePlumber recreates the speaker node (restart, USB replug).
+    pipewire -c "$CONF" &
+    pid=$!
+    loud_watch &
+    wpid=$!
+    trap 'pkill -P "$wpid" 2>/dev/null; kill "$pid" "$wpid" 2>/dev/null' TERM INT EXIT
+    while kill -0 "$pid" 2>/dev/null; do ensure_links; sleep 2; done
+    wait "$pid" ;;
+  -h | --help) usage ;;
+  *)
+    i=$(band_index "$1") || { usage >&2; exit 1; }
+    if [[ -n ${2:-} ]]; then set_band "$i" "$2" rel; keep_custom; commit; fi
+    show ;;
+esac

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "sabbir.m60-eq",
+  "name": "M60 EQ",
+  "version": "1.1.0",
+  "author": "sabbir",
+  "description": "Software EQ for the Edifier M60: five bands, presets with a kept custom curve, volume-following loudness compensation, Bluetooth sub controls and signal-path details.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "M60Eq.qml"
+  },
+  "barWidget": {
+    "displayName": "M60 EQ",
+    "description": "Speaker EQ, loudness, BT sub and volume in one panel; right-click bypasses",
+    "category": "Audio",
+    "defaultSection": "right",
+    "allowMultiple": false,
+    "aliases": [
+      "equalizer",
+      "eq",
+      "bass",
+      "treble",
+      "loudness",
+      "subwoofer"
+    ]
+  }
+}
