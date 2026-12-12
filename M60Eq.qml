@@ -10,7 +10,8 @@ import qs.Ui
 // Software EQ for the Edifier M60 (driven by the bundled bin/m60-eq).
 // Left click: panel with the response curve (drag a band's dot up or down,
 // scroll over it, right-click to reset), presets, loudness compensation, the
-// Bluetooth sub (sabbir.bt-sub's script), volume and signal-path details.
+// Bluetooth sub (sabbir.bt-sub's script), AirPlay receiver, volume and
+// signal-path details.
 // Right click: bypass on/off. Scroll: sub band +/- 1 dB.
 // Shown while the "M60 EQ" sink is loaded.
 Panel {
@@ -203,10 +204,10 @@ Panel {
   readonly property bool loudActive: eqOn && loudOn && (loudGains[0] !== 0 || loudGains[1] !== 0)
 
   Component.onCompleted: refresh()
-  onOpenedChanged: { protectConfirm = false; if (opened) { refresh(); refreshSub(); refreshStats() } }
+  onOpenedChanged: { protectConfirm = false; if (opened) { refresh(); refreshSub(); refreshStats(); refreshAirplay() } }
 
   // Signal-path details refresh only while the panel is open.
-  Timer { interval: 2000; repeat: true; running: root.opened; onTriggered: { root.refreshStats(); if (root.knob !== null && !strengthApply.running && !widthApply.running) root.refresh() } }
+  Timer { interval: 2000; repeat: true; running: root.opened; onTriggered: { root.refreshStats(); root.refreshAirplay(); if (root.knob !== null && !strengthApply.running && !widthApply.running) root.refresh() } }
   Process {
     id: statsProc
     command: [root.script, "stats"]
@@ -248,6 +249,40 @@ Panel {
     id: crossoverApply
     interval: 120
     onTriggered: Quickshell.execDetached([root.subScript, "crossover", String(root.subCrossover)])
+  }
+
+  // AirPlay receiver (shairport-sync, bin/m60-airplay): plays into the EQ.
+  readonly property string airplayScript: decodeURIComponent(Qt.resolvedUrl("bin/m60-airplay").toString().replace(/^file:\/\//, ""))
+  property var airplay: ({ installed: false, running: false, name: "", takeover: false, active: false, client: "", state: "", title: "", artist: "", art: "" })
+  property bool airplayBusy: false
+  function refreshAirplay() { if (!airplayProc.running) airplayProc.running = true }
+  function runAirplay(args) {
+    if (airplayRunProc.running) return
+    airplayBusy = true
+    airplayRunProc.command = [root.airplayScript].concat(args)
+    airplayRunProc.running = true
+  }
+  Process {
+    id: airplayProc
+    command: [root.airplayScript, "json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var a
+        try { a = JSON.parse(String(text)) } catch (e) { return }
+        if (!a || typeof a !== "object") return
+        function str(v, n) { return typeof v === "string" ? v.slice(0, n) : "" }
+        root.airplay = {
+          installed: a.installed === true, running: a.running === true, name: str(a.name, 40),
+          takeover: a.takeover === true, active: a.active === true, client: str(a.client, 60),
+          state: str(a.state, 20), title: str(a.title, 120), artist: str(a.artist, 120),
+          art: /^file:\/\/\/tmp\/shairport-sync\/[^\s]*$/.test(String(a.art)) && String(a.art).indexOf("..") < 0 ? String(a.art) : ""
+        }
+      }
+    }
+  }
+  Process {
+    id: airplayRunProc
+    onExited: { root.airplayBusy = false; root.refreshAirplay() }
   }
 
   Process {
@@ -1100,6 +1135,139 @@ Panel {
               verticalPadding: Style.space(3)
             onClicked: { root.calibrating = true; calibrateProc.running = true }
             }
+          }
+        }
+
+        // AirPlay: other devices on the network can play through the M60
+        // (and its EQ). Shown while shairport-sync is installed.
+        PanelSeparator { visible: airplayGroup.visible; foreground: root.fg }
+        Column {
+          id: airplayGroup
+          visible: root.airplay.installed
+          width: parent.width
+          spacing: Style.space(8)
+          GroupHeader {
+            title: strings.t("airplay.title")
+            note: !root.airplay.running ? strings.t("airplay.off")
+              : root.airplay.active ? strings.t("airplay.from").arg(root.airplay.client || strings.t("airplay.someone"))
+              : strings.t("airplay.visible").arg(root.airplay.name)
+            switchable: true
+            checked: root.airplay.running
+            busy: root.airplayBusy
+            interactive: !root.airplayBusy
+            onToggled: root.runAirplay([root.airplay.running ? "off" : "on"])
+          }
+
+          // What's playing, with a way to drop the sender.
+          Item {
+            visible: root.airplay.running && root.airplay.active
+            width: parent.width
+            height: Math.max(art.height, nowCol.implicitHeight)
+            Rectangle {
+              id: art
+              width: Style.space(40)
+              height: width
+              radius: Style.space(5)
+              clip: true
+              color: Qt.alpha(root.fg, 0.08)
+              Text {
+                anchors.centerIn: parent
+                visible: artImage.status !== Image.Ready
+                textFormat: Text.PlainText
+                text: "󰀂"
+                color: root.fg
+                opacity: 0.5
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.subtitle
+              }
+              Image {
+                id: artImage
+                anchors.fill: parent
+                source: root.airplay.art
+                sourceSize.width: width * 2
+                sourceSize.height: height * 2
+                fillMode: Image.PreserveAspectCrop
+                asynchronous: true
+                cache: false
+              }
+            }
+            Column {
+              id: nowCol
+              anchors.left: art.right
+              anchors.leftMargin: Style.space(10)
+              anchors.right: dropButton.left
+              anchors.rightMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(1)
+              Label {
+                width: parent.width
+                font.bold: true
+                font.pixelSize: Style.font.bodySmall
+                text: root.airplay.title !== "" ? root.airplay.title : strings.t("airplay.streaming")
+              }
+              Label {
+                width: parent.width
+                visible: text !== ""
+                opacity: 0.6
+                font.pixelSize: Style.font.caption
+                text: root.airplay.state === "Paused" && root.airplay.artist !== "" ? strings.t("airplay.paused").arg(root.airplay.artist)
+                  : root.airplay.state === "Paused" ? strings.t("airplay.pausedOnly") : root.airplay.artist
+              }
+            }
+            Button {
+              id: dropButton
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t("airplay.disconnect")
+              iconText: "󰅙"
+              bordered: true
+              enabled: !root.airplayBusy
+              foreground: root.fg
+              fontFamily: root.bar.fontFamily
+              fontSize: Style.font.caption
+              verticalPadding: Style.space(3)
+              onClicked: root.runAirplay(["disconnect"])
+            }
+          }
+
+          // Speaker name: applied on Enter or when the field loses focus.
+          SubSlider {
+            visible: root.airplay.running
+            label: strings.t("airplay.name")
+            value: strings.t("airplay.nameHint")
+            TextField {
+              id: nameField
+              width: parent.width
+              text: root.airplay.name
+              maximumLength: 40
+              placeholderText: "M60"
+              enabled: !root.airplayBusy
+              foreground: root.fg
+              accent: root.accent
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              function apply() {
+                var n = String(text).trim()
+                if (n === "" ) { text = root.airplay.name; return }
+                if (n !== root.airplay.name) root.runAirplay(["name", n])
+              }
+              onAccepted: { apply(); focus = false }
+              onEditingFinished: apply()
+              Keys.onEscapePressed: { text = root.airplay.name; focus = false }
+            }
+          }
+
+          EffectTile {
+            visible: root.airplay.running
+            width: parent.width
+            title: strings.t("airplay.takeover")
+            checked: root.airplay.takeover
+            adjustable: false
+            valueText: root.airplay.takeover ? strings.t("on") : strings.t("off")
+            note: root.airplay.takeover ? strings.t("airplay.takeoverOn") : strings.t("airplay.takeoverOff")
+            tooltip: strings.t("airplay.restartNote")
+            interactive: !root.airplayBusy
+            onToggled: root.runAirplay(["takeover", root.airplay.takeover ? "off" : "on"])
           }
         }
 

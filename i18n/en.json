@@ -82,5 +82,20 @@
   "protect.confirm": "Click again to turn off",
   "protect.confirmValue": "Sure?",
   "stats.none": "none",
-  "stats.loudnessOff": "flat at %1 dB"
+  "stats.loudnessOff": "flat at %1 dB",
+  "airplay.title": "AirPlay",
+  "airplay.off": "Off · hidden from other devices",
+  "airplay.visible": "Visible as “%1” on your network",
+  "airplay.from": "Playing from %1",
+  "airplay.someone": "another device",
+  "airplay.streaming": "Streaming",
+  "airplay.paused": "Paused · %1",
+  "airplay.pausedOnly": "Paused",
+  "airplay.disconnect": "Disconnect",
+  "airplay.name": "Speaker name",
+  "airplay.nameHint": "Enter to apply",
+  "airplay.takeover": "Let others take over",
+  "airplay.takeoverOn": "A second device can interrupt the one playing",
+  "airplay.takeoverOff": "Others wait until the current device stops",
+  "airplay.restartNote": "Changing this restarts the receiver, which drops whoever is playing"
 }

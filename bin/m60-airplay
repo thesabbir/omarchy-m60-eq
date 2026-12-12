@@ -1,0 +1,75 @@
+#!/bin/bash
+# AirPlay receiver (shairport-sync user service) for the M60 EQ panel.
+#
+#   m60-airplay json              state for the panel
+#   m60-airplay on|off|toggle     start/stop the receiver (and enable/disable it at login)
+#   m60-airplay name NAME         rename the speaker (restarts the receiver)
+#   m60-airplay takeover on|off   let a second device interrupt the one playing (restarts)
+#   m60-airplay disconnect        drop the current sender
+#
+# The receiver plays into the "M60 EQ" sink; see ~/.config/shairport-sync/.
+set -u
+UNIT=shairport-sync.service
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/shairport-sync/shairport-sync.conf
+BUS=org.gnome.ShairportSync
+OBJ=/org/gnome/ShairportSync
+
+prop() { # interface property -> JSON value (or null)
+  busctl --user --json=short get-property "$BUS" "$OBJ" "$1" "$2" 2>/dev/null | jq -c '.data' 2>/dev/null || echo null
+}
+
+conf_name() { sed -nE 's/^[[:space:]]*name[[:space:]]*=[[:space:]]*"(.*)";.*/\1/p' "$CONF" | head -1; }
+conf_takeover() { grep -qE '^[[:space:]]*allow_session_interruption[[:space:]]*=[[:space:]]*"yes"' "$CONF" && echo true || echo false; }
+
+restart_if_running() { systemctl --user is-active -q "$UNIT" && systemctl --user restart "$UNIT"; true; }
+
+json() {
+  local installed=false enabled=false running=false
+  command -v shairport-sync >/dev/null && [ -f "$CONF" ] && installed=true
+  systemctl --user is-enabled -q "$UNIT" 2>/dev/null && enabled=true
+  systemctl --user is-active -q "$UNIT" 2>/dev/null && running=true
+  local active=null client=null state=null meta=null
+  if $running; then
+    active=$(prop $BUS Active)
+    client=$(prop $BUS.RemoteControl ClientName)
+    state=$(prop $BUS.RemoteControl PlayerState)
+    meta=$(prop $BUS.RemoteControl Metadata)
+  fi
+  jq -nc \
+    --argjson installed "$installed" --argjson enabled "$enabled" --argjson running "$running" \
+    --arg name "$(conf_name)" --argjson takeover "$(conf_takeover)" \
+    --argjson active "${active:-null}" --argjson client "${client:-null}" \
+    --argjson state "${state:-null}" --argjson meta "${meta:-null}" '
+    def s: if type == "string" then .[0:120] else "" end;
+    {installed: $installed, enabled: $enabled, running: $running, name: $name, takeover: $takeover,
+     active: ($active == true), client: ($client | s), state: ($state | s),
+     title: ($meta["xesam:title"].data | s),
+     artist: (($meta["xesam:artist"].data // []) | if type == "array" then join(", ") else . end | s),
+     art: ($meta["mpris:artUrl"].data | s
+           | if startswith("file:///tmp/shairport-sync/") and (test("\\.\\.") | not) then . else "" end)}'
+}
+
+case "${1:-json}" in
+  json) json ;;
+  on) systemctl --user enable --now "$UNIT" ;;
+  off) systemctl --user disable --now "$UNIT" ;;
+  toggle) if systemctl --user is-active -q "$UNIT"; then "$0" off; else "$0" on; fi ;;
+  name)
+    # Plain text only: no quotes, backslashes or control characters in the libconfig string.
+    n=$(printf '%s' "${2:-}" | tr -d '"\\' | tr -d '[:cntrl:]' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g' | cut -c1-40)
+    [ -n "$n" ] || { echo "m60-airplay: name can't be empty" >&2; exit 2; }
+    [ "$n" = "$(conf_name)" ] && exit 0
+    esc=$(printf '%s' "$n" | sed -e 's/[&|]/\\&/g')
+    sed -i -E "s|^([[:space:]]*name[[:space:]]*=[[:space:]]*)\".*\";|\1\"$esc\";|" "$CONF"
+    restart_if_running ;;
+  takeover)
+    case "${2:-}" in on) v=yes ;; off) v=no ;; *) echo "usage: m60-airplay takeover on|off" >&2; exit 2 ;; esac
+    if grep -qE '^[[:space:]]*allow_session_interruption' "$CONF"; then
+      sed -i -E "s|^([[:space:]]*allow_session_interruption[[:space:]]*=[[:space:]]*)\"[a-z]*\";|\1\"$v\";|" "$CONF"
+    else
+      sed -i -E "0,/^[[:space:]]*name[[:space:]]*=.*/s||&\n  allow_session_interruption = \"$v\";  // a second device may take over|" "$CONF"
+    fi
+    restart_if_running ;;
+  disconnect) busctl --user call "$BUS" "$OBJ" $BUS DropSession ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
