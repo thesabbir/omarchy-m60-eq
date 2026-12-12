@@ -57,9 +57,6 @@
   "preset.movie": "Movie",
   "preset.night": "Night",
   "off": "Off",
-  "vbass": "Virtual bass",
-  "vbass.note": "Harmonics make the deep bass audible",
-  "vbass.amount": "Amount",
   "width": "Stereo width",
   "width.note": "Wider image above 200 Hz, bass stays centred",
   "width.amount": "Width",
@@ -67,7 +64,6 @@
   "protect.note": "30 Hz high-pass · −1 dBFS limiter",
   "protect.nolimiter": "30 Hz high-pass (LSP limiter not installed)",
   "stats.fx": "Fx",
-  "stats.vbass": "vbass %1%",
   "stats.width": "width %1%",
   "stats.protect": "hpf %1 Hz · lim %2 dBFS",
   "knob.note": "Speaker knob %1/%2 (%3 dB)",
@@ -79,11 +75,12 @@
   "loudness.short": "Fuller sound at low volume",
   "loudness.tile": "%1 bass · %2 treble dB",
   "loudness.tip": "Lifts bass and treble as the volume drops, so the balance holds at low levels",
-  "vbass.short": "Deeper-sounding bass",
   "width.short": "Wider stereo image",
   "protect.short": "Protection",
   "protect.tile": "30 Hz · −1 dBFS limit",
   "protect.tileNoLimiter": "30 Hz high-pass",
   "protect.confirm": "Click again to turn off",
-  "protect.confirmValue": "Sure?"
+  "protect.confirmValue": "Sure?",
+  "stats.none": "none",
+  "stats.loudnessOff": "flat at %1 dB"
 }

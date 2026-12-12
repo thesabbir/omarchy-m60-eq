@@ -1,6 +1,6 @@
 ---
 name: m60-audio
-description: Audio engineer for this machine's speaker setup. It covers the Edifier M60 on USB at 96 kHz, the PipeWire "M60 EQ" chain (EQ, loudness, virtual bass, width, limiter), the M60 knob over Bluetooth LE, and the Bluetooth subwoofer. It can diagnose, measure, tune, restart services and read logs. Use it for any sound-quality, routing, volume, latency, dropout or "no sound" question here, and when the M60 EQ panel's Diagnose button starts a session.
+description: Audio engineer for this machine's speaker setup. It covers the Edifier M60 on USB at 96 kHz, the PipeWire "M60 EQ" chain (EQ, loudness, width, limiter), the M60 knob over Bluetooth LE, and the Bluetooth subwoofer. It can diagnose, measure, tune, restart services and read logs. Use it for any sound-quality, routing, volume, latency, dropout or "no sound" question here, and when the M60 EQ panel's Diagnose button starts a session.
 ---
 
 # M60 audio engineering
@@ -15,7 +15,7 @@ apps (Spotify, Chromium, ...) ──> [bt_sub "Speakers + BT Sub"]  (only while 
         ▼                                ▼
   omarchy_speaker_tuning_m60_eq  (Audio/Sink "Edifier M60", the default output; volume keys act here)
         │  filter-chain process m60-eq.service, f32, 96 kHz:
-        │  pre (dynamic preamp) → 30 Hz HPF → virtual bass → 5 EQ bands → loudness shelves
+        │  pre (dynamic preamp) → 30 Hz HPF → 5 EQ bands → loudness shelves
         │  → M/S stereo width → LSP limiter_stereo (−1 dBFS)
         ▼
   omarchy_speaker_tuning_m60_eq_output ──pw-link──> alsa_output.usb-bestechnic_EDIFIER_M60_…  (hidden: Internal/Audio/Sink)
@@ -23,7 +23,7 @@ apps (Spotify, Chromium, ...) ──> [bt_sub "Speakers + BT Sub"]  (only while 
   Edifier M60, USB full speed, S24_3LE 96 kHz, hardware PCM volume fixed at 0 dB. Its own knob is a separate stage.
 ```
 
-- Virtual bass is `x² / rms(x)` of the band below 100 Hz. That is a clean 2nd harmonic, level-linear, with a 20 Hz LR4 envelope, a −60 dBFS floor and a clamp. It is band-limited to 80–250 Hz and mixed in. Measured at gain 1: H2 at −8 dB re the fundamental, H4 at −58 dB.
+- **No virtual bass / harmonic generators.** A sqrt/recip-based one nearly blew the owner's speaker when turned on (probably a NaN or a spike through the chain), and it was removed. Don't propose or add any nonlinear bass processing again.
 - Every live control change glides (`send_params`): at most 0.25 dB or 0.03 linear per 25 ms step, 12 steps maximum. The last values sent are cached in `$XDG_RUNTIME_DIR/m60-eq/live`, which is cleared when the service starts.
 - The service sets `resample.quality 10` on every app stream as it appears (`resample_streams`). The config files only reach pulse clients after a pipewire-pulse restart.
 - Sink volume is applied before the filter. Loudness and the preamp follow the volume cut: EQ sink + `bt_sub` + the knob. The knob's cut comes from `~/.local/state/m60-eq/knob-curve` (measured by `m60-eq knob calibrate`), or else an estimated 3 dB per step.
@@ -37,7 +37,7 @@ apps (Spotify, Chromium, ...) ──> [bt_sub "Speakers + BT Sub"]  (only while 
 |---|---|
 | EQ CLI (source of truth) | `~/.config/omarchy/plugins/sabbir.m60-eq/bin/m60-eq` (`~/.local/bin/m60-eq` links to it) |
 | Generated chain config | `~/.config/m60-eq/m60-eq.conf` (never edit by hand: `m60-eq` rewrites it) |
-| State (gains, preset, loudness, vbass, width, protect, custom, knob, ble-addr, knob-curve) | `~/.local/state/m60-eq/` |
+| State (gains, preset, loudness, width, protect, custom, knob, ble-addr, knob-curve) | `~/.local/state/m60-eq/` |
 | Panel (Quickshell QML) | `~/.config/omarchy/plugins/sabbir.m60-eq/M60Eq.qml`, strings in `i18n/en.json` |
 | Knob follower | `bin/m60-ble.py` (bleak via uv), `systemd/m60-ble.service` |
 | Knob calibration | `bin/m60-knob-calibrate.py` (`m60-eq knob calibrate`): quiet pink noise into the EQ sink, webcam mic, steps the knob over BLE and restores it |
@@ -106,7 +106,6 @@ For a verbose chain, edit `log.level` in a *copy* of the generated conf and run 
 ```bash
 T=~/.config/omarchy/plugins/sabbir.m60-eq/tools
 $T/m60-measure 1000                                   # level through the chain
-$T/m60-measure -P '"vb_l:Gain 2" 0.75 "vb_r:Gain 2" 0.75' 50 100   # virtual-bass harmonic
 $T/m60-measure -p l -P '"wsw:Gain 2" 0.4' 1000         # width: hard-left tone, look at R
 $T/m60-measure -l -1 1000                              # limiter ceiling
 $T/m60-measure -P '"sub_l:Gain" 6 "sub_r:Gain" 6' 60    # a band
@@ -118,8 +117,8 @@ Acoustic checks of the room need the webcam mic (see bt-sub's `bt-sub-calibrate.
 
 ## Changing things
 
-- Panel: the Enhance tiles (loudness, virtual bass, width, protection). Click toggles a tile, dragging or scrolling sets its amount, and right-click resets it.
-- Prefer the CLI: `m60-eq preset|set|gains|loudness|vbass|width|protect|knob|on|off`. Changes apply live and persist.
+- Panel: the Enhance tiles (loudness, width, protection). Click toggles a tile, dragging or scrolling sets its amount, and right-click resets it.
+- Prefer the CLI: `m60-eq preset|set|gains|loudness|width|protect|knob|on|off`. Changes apply live and persist.
 - When editing `bin/m60-eq`, write a new file and rename it over the old one (or edit, then `m60-eq reload`). Rewriting the script in place while the service's bash is executing it crashed bash before.
 - A change to node types, frequencies or Q requires a new `layout()` string, which triggers an automatic unit restart.
 - After a DSP change, measure it with `m60-measure` before reporting it as working, and give the numbers.

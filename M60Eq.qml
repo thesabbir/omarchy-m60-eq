@@ -70,8 +70,6 @@ Panel {
   property var loudGains: [0, 0]
   // The speaker's own volume (knob/remote), followed over Bluetooth LE by m60-ble.
   property var knob: null
-  property bool vbOn: false
-  property int vbStrength: 50
   property bool widthOn: false
   property int widthAmount: 140
   property bool protectOn: true
@@ -134,12 +132,15 @@ Panel {
     if (g.rate) rows.push([strings.t("stats.graph"), [khz(g.rate) + "Hz", "q" + g.quantum, ms(g.quantum, g.rate), strings.tn("stats.xruns", g.xruns).arg(g.xruns)].join(" · ")])
     rows.push([strings.t("stats.dsp"), ["f32", strings.tn("stats.biquads", p.filters).arg(p.filters), strings.t("stats.preamp").arg(db(Number(p.preamp) || 0))].join(" · ")])
     var fx = s.fx || {}, fxParts = []
-    if (fx.vbass !== null && fx.vbass !== undefined) fxParts.push(strings.t("stats.vbass").arg(fx.vbass))
     if (fx.width !== null && fx.width !== undefined) fxParts.push(strings.t("stats.width").arg(fx.width))
     if (fx.protect) fxParts.push(strings.t("stats.protect").arg(fx.hpf).arg(fx.limit))
-    if (fxParts.length) rows.push([strings.t("stats.fx"), fxParts.join(" · ")])
-    if (Array.isArray(p.loudness) && (p.loudness[0] || p.loudness[1]))
-      rows.push([strings.t("stats.loudness"), strings.t("stats.loudnessValue").arg(db(p.loudness[0])).arg(db(p.loudness[1])).arg(db(-(Number(p.volume_cut) || 0)))])
+    // Fixed rows (shown even when off), so toggling an effect doesn't
+    // resize the panel.
+    rows.push([strings.t("stats.fx"), fxParts.length ? fxParts.join(" · ") : strings.t("stats.none")])
+    var cut = db(-(Number(p.volume_cut) || 0))
+    rows.push([strings.t("stats.loudness"), Array.isArray(p.loudness) && (p.loudness[0] || p.loudness[1])
+      ? strings.t("stats.loudnessValue").arg(db(p.loudness[0])).arg(db(p.loudness[1])).arg(cut)
+      : strings.t("stats.loudnessOff").arg(cut)])
     if (d.open) {
       rows.push([strings.t("stats.output"), [String(d.link).toLowerCase().replace(" speed", "-speed"), sampleFormat(d.format), khz(d.rate) + "Hz", d.channels + "ch"].join(" · ")])
       rows.push([strings.t("stats.buffer"), strings.t("stats.bufferValue").arg(d.period).arg(d.buffer).arg(ms(d.buffer, d.rate))])
@@ -205,7 +206,7 @@ Panel {
   onOpenedChanged: { protectConfirm = false; if (opened) { refresh(); refreshSub(); refreshStats() } }
 
   // Signal-path details refresh only while the panel is open.
-  Timer { interval: 2000; repeat: true; running: root.opened; onTriggered: { root.refreshStats(); if (root.knob !== null && !strengthApply.running && !vbApply.running && !widthApply.running) root.refresh() } }
+  Timer { interval: 2000; repeat: true; running: root.opened; onTriggered: { root.refreshStats(); if (root.knob !== null && !strengthApply.running && !widthApply.running) root.refresh() } }
   Process {
     id: statsProc
     command: [root.script, "stats"]
@@ -281,10 +282,6 @@ Panel {
         } else {
           root.knob = null
         }
-        if (s.vbass && typeof s.vbass === "object") {
-          root.vbOn = s.vbass.enabled === true
-          root.vbStrength = Math.max(0, Math.min(100, Math.round(Number(s.vbass.strength) || 0)))
-        }
         if (s.width && typeof s.width === "object") {
           root.widthOn = s.width.enabled === true
           root.widthAmount = Math.max(100, Math.min(200, Math.round(Number(s.width.amount) || 100)))
@@ -308,7 +305,6 @@ Panel {
     interval: 90
     onTriggered: Quickshell.execDetached([root.script, "gains"].concat(root.gains.map(String)))
   }
-  Timer { id: vbApply; interval: 120; onTriggered: root.setFeature("vbass", root.vbStrength) }
   Timer { id: widthApply; interval: 120; onTriggered: root.setFeature("width", root.widthAmount) }
 
   // Spectrum analyzer: runs only while the panel is open (bin/m60-spectrum
@@ -960,7 +956,7 @@ Panel {
           }
         }
 
-        // Enhancements as four compact tiles: click switches one, dragging
+        // Enhancements as three compact tiles: click switches one, dragging
         // across it (or scrolling) sets its amount, right-click resets it. The
         // tile fills to its amount, so every setting stays visible.
         Column {
@@ -973,9 +969,8 @@ Panel {
             foreground: root.fg
             fontFamily: root.bar.fontFamily
           }
-          Grid {
+          Row {
             width: parent.width
-            columns: 2
             spacing: Style.space(8)
             EffectTile {
               title: strings.t("loudness")
@@ -992,19 +987,6 @@ Panel {
               onReset: { root.loudStrength = 70; strengthApply.restart() }
             }
             EffectTile {
-              title: strings.t("vbass")
-              checked: root.vbOn
-              amount: root.vbStrength / 100
-              valueText: root.vbOn ? Commons.I18n.formatNumber(root.vbStrength, 0) + "%" : strings.t("off")
-              note: strings.t("vbass.short")
-              tooltip: strings.t("vbass.note")
-              interactive: !root.busy
-              onToggled: { root.vbOn = !root.vbOn; root.setFeature("vbass", root.vbOn ? "on" : "off") }
-              onAdjusted: function(f) { root.vbOn = true; root.vbStrength = Math.round(f * 20) * 5; vbApply.restart() }
-              onStepped: function(d) { root.vbOn = true; root.vbStrength = Math.max(0, Math.min(100, root.vbStrength + d * 5)); vbApply.restart() }
-              onReset: { root.vbStrength = 50; vbApply.restart() }
-            }
-            EffectTile {
               title: strings.t("width")
               checked: root.widthOn
               amount: (root.widthAmount - 100) / 100
@@ -1017,7 +999,9 @@ Panel {
               onStepped: function(d) { root.widthOn = true; root.widthAmount = Math.max(100, Math.min(200, root.widthAmount + d * 5)); widthApply.restart() }
               onReset: { root.widthAmount = 140; widthApply.restart() }
             }
-            EffectTile {
+          }
+          EffectTile {
+              width: parent.width
               title: strings.t("protect.short")
               checked: root.protectOn
               adjustable: false
@@ -1035,7 +1019,6 @@ Panel {
                 root.setFeature("protect", root.protectOn ? "on" : "off")
               }
             }
-          }
           Text {
             width: parent.width
             textFormat: Text.PlainText

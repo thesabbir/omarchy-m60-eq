@@ -10,8 +10,6 @@
 #   m60-eq on|off|toggle       bypass the EQ (keeps your settings)
 #   m60-eq loudness [on|off|toggle|PCT]
 #                              volume-following bass/treble lift; PCT = strength 0-100
-#   m60-eq vbass [on|off|toggle|PCT]
-#                              virtual bass: harmonics of the deep bass; PCT = 0-100
 #   m60-eq width [on|off|toggle|PCT]
 #                              stereo width above 200 Hz; PCT = 100 (as is) to 200
 #   m60-eq protect [on|off|toggle]
@@ -80,24 +78,12 @@ LOUD_SLOPE=(0.35 0.1)
 LOUD_MAX=(8 3)
 
 # Extras, all tunable live:
-# - Virtual bass ("missing fundamental", as in MaxxBass or Asahi's Bankstown):
-#   bass below VB_FC is squared and divided by its own RMS envelope
-#   (x^2 / rms(x)): for a note that is a clean 2nd harmonic (cos^2 = (1 + cos 2wt)/2)
-#   whose level follows the note's linearly, without the sharp corners (and
-#   upper-harmonic grit) of a rectifier. It is kept to 80-250 Hz, where the
-#   M60's 3.5" woofers play cleanly, and mixed back in; the ear infers the
-#   fundamental the woofers can't move enough air for. The envelope is x^2
-#   through a 20 Hz LR4 low-pass (a ~15 ms attack), floored at -60 dBFS, and
-#   the ratio is clamped so a note's onset can't spike.
 # - Stereo width: mid/side, with only side content above WIDTH_HP scaled, so
 #   bass stays centred and mono-safe. 100% = untouched.
 # - Protection: a subsonic high-pass at HPF_HZ (below the M60's port tuning,
 #   where cone excursion rises fast and nothing is audible) and a lookahead
 #   limiter at LIMIT_DB (LSP), which lets the preamp leave PROTECT_ALLOW dB of
 #   rare peaks to the limiter instead of cutting the level for them.
-VB_FC=100
-VB_MAX=1.0
-VB_ENV_HZ=20
 WIDTH_HP=200
 HPF_HZ=30
 LIMIT_DB=-1
@@ -107,14 +93,13 @@ KNOB_STEP_DB=3
 have_limiter() { [[ -d /usr/lib/lv2/lsp-plugins.lv2 ]]; }
 
 load() {
-  G=(0 0 0 0 0); ON=1; LOUD=0; LOUD_PCT=70; VB=0; VB_PCT=50; WIDTH=0; WIDTH_PCT=140; PROTECT=1
+  G=(0 0 0 0 0); ON=1; LOUD=0; LOUD_PCT=70; WIDTH=0; WIDTH_PCT=140; PROTECT=1
   [[ -r $STATE_DIR/gains ]] && read -r -a G <"$STATE_DIR/gains" || true
   [[ -r $STATE_DIR/enabled ]] && ON=$(<"$STATE_DIR/enabled") || true
   [[ -r $STATE_DIR/loudness ]] && read -r LOUD LOUD_PCT <"$STATE_DIR/loudness" || true
-  [[ -r $STATE_DIR/vbass ]] && read -r VB VB_PCT <"$STATE_DIR/vbass" || true
   [[ -r $STATE_DIR/width ]] && read -r WIDTH WIDTH_PCT <"$STATE_DIR/width" || true
   [[ -r $STATE_DIR/protect ]] && read -r PROTECT <"$STATE_DIR/protect" || true
-  LOUD_PCT=${LOUD_PCT:-70} VB_PCT=${VB_PCT:-50} WIDTH_PCT=${WIDTH_PCT:-140} PROTECT=${PROTECT:-1}
+  LOUD_PCT=${LOUD_PCT:-70} WIDTH_PCT=${WIDTH_PCT:-140} PROTECT=${PROTECT:-1}
   PRESETS[custom]="0 0 0 0 0"
   if [[ -r $STATE_DIR/custom ]]; then
     PRESETS[custom]=$(<"$STATE_DIR/custom")
@@ -171,7 +156,6 @@ loud_gains() {
       for (i = 1; i <= 2; i++) { g = c * S[i] * p / 100; if (g > M[i]) g = M[i]; printf "%s%.1f", (i > 1 ? " " : ""), g } }'
 }
 # Live values of the extras ("off" values leave the signal untouched).
-vb_gain() { if [[ $ON == 1 && $VB == 1 ]]; then awk -v p="$VB_PCT" -v m="$VB_MAX" 'BEGIN{printf "%.3f", p / 100 * m}'; else echo 0; fi; }
 width_side() { if [[ $ON == 1 && $WIDTH == 1 ]]; then awk -v p="$WIDTH_PCT" 'BEGIN{printf "%.3f", p / 100 - 1}'; else echo 0; fi; }
 protect_on() { [[ $ON == 1 && $PROTECT == 1 ]] && echo 1 || echo 0; }
 hpf_freq() { [[ $(protect_on) == 1 ]] && echo "$HPF_HZ" || echo 5; }
@@ -205,13 +189,12 @@ curve_peak() {
 # Preamp in dB: only as much cut as the boosts need at this volume. The sink
 # volume is applied before the EQ, so a source at full scale reaches the EQ at
 # -cut dB; boosts up to the cut can't clip. With protection on, the limiter
-# takes the last PROTECT_ALLOW dB; without it, virtual bass and width get
-# headroom of their own.
+# takes the last PROTECT_ALLOW dB; without it, width gets headroom of its own.
 preamp() {
   awk -v peak="$(curve_peak)" -v cut="$(volume_cut)" -v prot="$(protect_on)" -v allow="$PROTECT_ALLOW" \
-      -v vb="$(vb_gain)" -v ws="$(width_side)" '
+      -v ws="$(width_side)" '
     BEGIN {
-      extra = prot ? -allow : 20 * log(1 + 0.45 * vb) / log(10) + 20 * log(1 + ws) / log(10)
+      extra = prot ? -allow : 20 * log(1 + ws) / log(10)
       need = peak + extra - cut
       printf "%.2f", (need > 0 ? -need : 0)
     }'
@@ -229,49 +212,28 @@ preset_name() {
 }
 
 # Number of biquads in the graph (for stats).
-biquad_count() { echo $((2 * (1 + 6 + ${#NAMES[@]} + ${#LOUD_NAMES[@]}) + 1)); }
+biquad_count() { echo $((2 * (1 + ${#NAMES[@]} + ${#LOUD_NAMES[@]}) + 1)); }
 
 save() {
   mkdir -p "${CONF%/*}" "$STATE_DIR"
   echo "${G[*]}" >"$STATE_DIR/gains"
   echo "$ON" >"$STATE_DIR/enabled"
   echo "$LOUD $LOUD_PCT" >"$STATE_DIR/loudness"
-  echo "$VB $VB_PCT" >"$STATE_DIR/vbass"
   echo "$WIDTH $WIDTH_PCT" >"$STATE_DIR/width"
   echo "$PROTECT" >"$STATE_DIR/protect"
   effective
-  local nodes="" links="" c i L prev vb ws pre last_l="" last_r="" out_l out_r
+  local nodes="" links="" c i L prev ws pre last_l="" last_r="" out_l out_r
   read -r -a L <<<"$(loud_gains)"
-  vb=$(vb_gain); ws=$(width_side); pre=$(mult "$(preamp)")
+  ws=$(width_side); pre=$(mult "$(preamp)")
   node() { nodes+="          $1"$'\n'; }
   link() { links+="          { output = \"$1\" input = \"$2\" }"$'\n'; }
   bq() { node "{ type = builtin name = $1 label = bq_$2 control = { \"Freq\" = $3 \"Q\" = $4${5:+ \"Gain\" = $5} } }"; }
-  # Per channel: preamp -> subsonic -> virtual bass -> EQ bands -> loudness.
+  # Per channel: preamp -> subsonic -> EQ bands -> loudness.
   for c in l r; do
     node "{ type = builtin name = pre_$c label = linear control = { \"Mult\" = $pre } }"
     bq "hpf_$c" highpass "$(hpf_freq)" 0.5
     link "pre_$c:Out" "hpf_$c:In"
-    bq "vlp1_$c" lowpass "$VB_FC" 0.707
-    bq "vlp2_$c" lowpass "$VB_FC" 0.707
-    node "{ type = builtin name = vsq_$c label = mult }"
-    bq "venv1_$c" lowpass "$VB_ENV_HZ" 0.707
-    bq "venv2_$c" lowpass "$VB_ENV_HZ" 0.707
-    node "{ type = builtin name = vfloor_$c label = linear control = { \"Mult\" = 1 \"Add\" = 0.000001 } }"
-    node "{ type = builtin name = vrms_$c label = sqrt }"
-    node "{ type = builtin name = vinv_$c label = recip }"
-    node "{ type = builtin name = vh_$c label = mult }"
-    node "{ type = builtin name = vclamp_$c label = clamp control = { \"Min\" = 0 \"Max\" = 2 } }"
-    bq "vhp_$c" highpass 80 0.707
-    bq "vlpo_$c" lowpass 250 0.707
-    node "{ type = builtin name = vb_$c label = mixer control = { \"Gain 1\" = 1 \"Gain 2\" = $vb } }"
-    link "hpf_$c:Out" "vlp1_$c:In"; link "vlp1_$c:Out" "vlp2_$c:In"
-    link "vlp2_$c:Out" "vsq_$c:In 1"; link "vlp2_$c:Out" "vsq_$c:In 2"
-    link "vsq_$c:Out" "venv1_$c:In"; link "venv1_$c:Out" "venv2_$c:In"; link "venv2_$c:Out" "vfloor_$c:In"
-    link "vfloor_$c:Out" "vrms_$c:In"; link "vrms_$c:Out" "vinv_$c:In"
-    link "vsq_$c:Out" "vh_$c:In 1"; link "vinv_$c:Out" "vh_$c:In 2"
-    link "vh_$c:Out" "vclamp_$c:In"; link "vclamp_$c:Out" "vhp_$c:In"; link "vhp_$c:Out" "vlpo_$c:In"
-    link "hpf_$c:Out" "vb_$c:In 1"; link "vlpo_$c:Out" "vb_$c:In 2"
-    prev=vb_$c
+    prev=hpf_$c
     for i in "${!NAMES[@]}"; do
       bq "${NAMES[i]}_$c" "${TYPES[i]}" "${FREQS[i]}" "${QS[i]}" "${E[i]}"
       link "$prev:Out" "${NAMES[i]}_$c:In"; prev=${NAMES[i]}_$c
@@ -413,11 +375,11 @@ send_params() {
 apply_live() {
   local id; id=$(node_id)
   [[ -n $id ]] || { systemctl --user restart "$UNIT"; return; }
-  local params c i vb hz
-  vb=$(vb_gain); hz=$(hpf_freq)
+  local params c i hz
+  hz=$(hpf_freq)
   params="$(dyn_params) \"wsw:Gain 2\" $(width_side)"
   for c in l r; do
-    params+=" \"hpf_$c:Freq\" $hz \"vb_$c:Gain 2\" $vb"
+    params+=" \"hpf_$c:Freq\" $hz"
     for i in "${!NAMES[@]}"; do params+=" \"${NAMES[i]}_$c:Gain\" ${E[i]}"; done
   done
   # alr (automatic level regulation) off: it pulls sustained loud passages
@@ -466,7 +428,7 @@ loud_watch() {
 }
 
 # Band types/frequencies can't change live: reload the EQ process when they do.
-layout() { echo "stereo-v5|${TYPES[*]}|${FREQS[*]}|${QS[*]}|${LOUD_TYPES[*]}|${LOUD_FREQS[*]}|${LOUD_QS[*]}|$VB_FC|$WIDTH_HP|$HPF_HZ|$(have_limiter && echo lim)"; }
+layout() { echo "stereo-v7|${TYPES[*]}|${FREQS[*]}|${QS[*]}|${LOUD_TYPES[*]}|${LOUD_FREQS[*]}|${LOUD_QS[*]}|$WIDTH_HP|$HPF_HZ|$(have_limiter && echo lim)"; }
 # WirePlumber does not set up ports for a node whose class it doesn't manage,
 # so give the speaker its stereo ports, then link the EQ output to it.
 ensure_links() {
@@ -516,7 +478,6 @@ show() {
   else
     echo "loudness  off"
   fi
-  [[ $VB == 1 ]] && echo "vbass     on, ${VB_PCT}%" || echo "vbass     off"
   [[ $WIDTH == 1 ]] && echo "width     on, ${WIDTH_PCT}%" || echo "width     off"
   [[ $PROTECT == 1 ]] && echo "protect   on (${HPF_HZ} Hz high-pass, ${LIMIT_DB} dBFS limiter$(have_limiter || echo ', LSP plugins missing'))" || echo "protect   off"
 }
@@ -533,8 +494,7 @@ json() {
   local L; read -r -a L <<<"$(loud_gains)"
   printf '],"loudness":{"enabled":%s,"strength":%s,"bass":%s,"treble":%s}' \
     "$([[ $LOUD == 1 ]] && echo true || echo false)" "$LOUD_PCT" "${L[0]}" "${L[1]}"
-  printf ',"vbass":{"enabled":%s,"strength":%s},"width":{"enabled":%s,"amount":%s},"protect":{"enabled":%s,"limiter":%s}}\n' \
-    "$([[ $VB == 1 ]] && echo true || echo false)" "$VB_PCT" \
+  printf ',"width":{"enabled":%s,"amount":%s},"protect":{"enabled":%s,"limiter":%s}}\n' \
     "$([[ $WIDTH == 1 ]] && echo true || echo false)" "$WIDTH_PCT" \
     "$([[ $PROTECT == 1 ]] && echo true || echo false)" "$(have_limiter && echo true || echo false)" |
     sed 's/}$//'
@@ -587,7 +547,7 @@ stats() {
     --arg resq "$(resample_quality "$(jq -r '.[0].name // empty' <<<"$feeds")")" \
     --arg preamp "$(effective; preamp)" \
     --arg loud "$(loud_gains)" --arg cut "$(volume_cut)" \
-    --argjson nbq "$(biquad_count)" --arg vb "$( (( ON && VB )) && echo "$VB_PCT")" \
+    --argjson nbq "$(biquad_count)" \
     --arg wd "$( (( ON && WIDTH )) && echo "$WIDTH_PCT")" --arg prot "$(protect_on)" \
     --arg knob "$(knob_state)" --arg kcut "$(knob_cut)" \
     --argjson bt "$bt" --argjson bton "$bt_on" \
@@ -603,7 +563,7 @@ stats() {
                   format: ($h.format // ""), rate: (($h.rate // "0") | split(" ")[0] | num),
                   channels: (($h.channels // "0") | num), period: (($h.period_size // "0") | num),
                   buffer: (($h.buffer_size // "0") | num) },
-        fx: { vbass: ($vb | tonumber? // null), width: ($wd | tonumber? // null),
+        fx: { width: ($wd | tonumber? // null),
               protect: ($prot == "1"), hpf: '"$HPF_HZ"', limit: '"$LIMIT_DB"' },
         dsp: { precision: "32-bit float", filters: $nbq, preamp: ($preamp | num),
                loudness: ($loud | split(" ") | map(num)), volume_cut: ($cut | num),
@@ -652,9 +612,9 @@ case ${1:-} in
   on) ON=1; commit ;;
   off) ON=0; commit ;;
   toggle) ON=$((1 - ON)); commit; [[ $ON == 1 ]] && echo "EQ on" || echo "EQ off" ;;
-  vbass | width | protect)
+  width | protect)
     feat=$1
-    case $feat in vbass) var=VB pvar=VB_PCT lo=0 hi=100 ;; width) var=WIDTH pvar=WIDTH_PCT lo=100 hi=200 ;; *) var=PROTECT pvar="" ;; esac
+    case $feat in width) var=WIDTH pvar=WIDTH_PCT lo=100 hi=200 ;; *) var=PROTECT pvar="" ;; esac
     case ${2:-} in
       "") ;;
       on) printf -v "$var" 1 ;;
