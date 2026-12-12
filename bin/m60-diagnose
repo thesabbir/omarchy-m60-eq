@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# m60-diagnose: snapshot the audio state, then open Claude Code in a terminal,
+# in this plugin's folder, with the m60-audio skill (.claude/skills/m60-audio).
+# The panel's Diagnose button runs this.
+set -uo pipefail
+plugin=$(dirname "$(dirname "$(realpath "$0")")")
+out=${XDG_RUNTIME_DIR:-/tmp}/m60-diagnose
+mkdir -p "$out"
+snap=$out/snapshot-$(date +%Y%m%d-%H%M%S).txt
+ls -t "$out"/snapshot-*.txt 2>/dev/null | tail -n +6 | xargs -r rm -f   # keep the last 5
+
+section() { printf '\n## %s\n' "$1"; }
+{
+  echo "# M60 audio snapshot, $(date '+%F %T')"
+  section "m60-eq";          timeout 5 m60-eq 2>&1
+  section "knob";            timeout 5 m60-eq knob 2>&1
+  section "stats";           timeout 8 m60-eq stats 2>&1 | jq . 2>/dev/null
+  section "services";        systemctl --user is-active m60-eq m60-ble bt-sub webcam-keeper pipewire wireplumber 2>&1 | paste -sd' '
+  section "M60 card";        c=$(grep -lx M60 /proc/asound/card*/id 2>/dev/null | head -1 | xargs -r dirname)
+                             if [[ -n $c ]]; then echo "$c"; head -3 "$c/stream0"; cat "$c/pcm0p/sub0/hw_params"; else echo "not on USB"; fi
+  section "default sink";    pactl get-default-sink
+  section "EQ links";        pw-link -l | grep -A2 -E '^omarchy_speaker_tuning_m60_eq_output'
+  section "pw-top";          timeout 4 pw-top -b -n 2 | awk '/^S +ID/{n++} n==2'
+  section "clock settings";  pw-metadata -n settings 2>/dev/null | grep -E 'clock\.'
+  section "m60-eq log";      journalctl --user -u m60-eq -n 25 --no-pager -o short-precise
+  section "m60-ble log";     journalctl --user -u m60-ble -n 15 --no-pager -o short-precise
+  section "pipewire/wireplumber warnings (1 h)"
+                             journalctl --user -u pipewire -u wireplumber --since -1h -p warning -n 30 --no-pager -o short-precise
+  section "USB (1 h)";       journalctl -k --since -1h --no-pager | grep -iE 'usb .*(disconnect|new)|bestechnic' | tail -10
+} >"$snap" 2>&1
+
+claude=$(command -v claude || bash -lc 'command -v claude' 2>/dev/null)
+[[ -n $claude ]] || { notify-send "M60 EQ" "Claude Code isn't installed (no 'claude' on PATH)"; exit 1; }
+prompt="/m60-audio Diagnose my audio. A snapshot from when I pressed Diagnose is at $snap: start with it, check the live state, then tell me briefly what's wrong or worth improving. Don't change anything before asking."
+exec omarchy-launch-terminal --dir="$plugin" -e "$claude" "$prompt"

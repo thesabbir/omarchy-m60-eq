@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# m60-measure [-l DB] [-p l|r|c] [-s SECS] [-P "PROPS"] FREQ [FREQ...]
+#
+# Measure the EQ's DSP offline: runs a private copy of the live chain
+# (~/.config/m60-eq/m60-eq.conf, nodes renamed m60test / m60test_out), plays a
+# sine at the first FREQ (default -20 dBFS, centre) into it, records its output
+# (never routed to a speaker: silent), and prints the L/R level at each FREQ.
+#   -P  extra live params first, e.g. -P '"vb_l:Gain 2" 0.75 "vb_r:Gain 2" 0.75'
+#   -p  l / r: tone on one channel only (stereo width tests)
+#   -c  a chain config other than the live one (e.g. from `m60-eq _conf FILE`)
+# It runs on the dummy driver (node.group pipewire.dummy), so it works while the
+# speaker is idle. Volume on the test sink is 100%, so the loudness lift and dynamic preamp see
+# no cut. Leaves nothing behind. Needs python3 (stdlib only).
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+lvl=-20 pan=c secs=2 props="" conf="${XDG_CONFIG_HOME:-$HOME/.config}/m60-eq/m60-eq.conf"
+while getopts "l:p:s:P:c:" o; do
+  case $o in l) lvl=$OPTARG ;; p) pan=$OPTARG ;; s) secs=$OPTARG ;; P) props=$OPTARG ;; c) conf=$OPTARG ;; *) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 1 ;; esac
+done
+shift $((OPTIND - 1))
+(($#)) || { sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 1; }
+tmp=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/m60-measure.XXXXXX")
+pids=()
+cleanup() { kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; [[ -n ${KEEP:-} ]] || rm -rf "$tmp"; }
+trap cleanup EXIT
+sed -e 's/"omarchy_speaker_tuning_m60_eq_output"/"m60test_out"/' -e 's/"omarchy_speaker_tuning_m60_eq"/"m60test"/' \
+    -e 's/node.nick = "Edifier M60"/node.nick = "M60 EQ test"/' -e 's/m60eq.service = true/m60eq.test = true\n        node.group = "pipewire.dummy"/' -e 's/libpipewire-module-rt /libpipewire-module-rt-disabled /' \
+    "$conf" >"$tmp/test.conf"
+python3 -I - "$tmp/tone.wav" "$1" "$lvl" "$pan" "$secs" <<'PY'
+import math, struct, sys, wave
+path, f, db, pan, secs = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4], float(sys.argv[5])
+a, n, rate = 32767 * 10 ** (db / 20), int(48000 * secs), 48000
+w = wave.open(path, "wb"); w.setnchannels(2); w.setsampwidth(2); w.setframerate(rate)
+fr = []
+for i in range(n):
+    v = int(max(-32767, min(32767, a * math.sin(2 * math.pi * f * i / rate) * min(1, i / 480, (n - i) / 480))))
+    fr.append(struct.pack("<hh", v if pan in "lc" else 0, v if pan in "rc" else 0))
+w.writeframes(b"".join(fr)); w.close()
+PY
+pipewire -c "$tmp/test.conf" >"$tmp/pw.log" 2>&1 & pids+=($!)
+for _ in $(seq 30); do id=$(pw-dump | jq -r '.[] | select(.info.props["node.name"] == "m60test") | .id' 2>/dev/null); [[ -n $id ]] && break; sleep 0.1; done
+[[ -n ${id:-} ]] || { echo "test instance didn't start:" >&2; cat "$tmp/pw.log" >&2; exit 1; }
+sleep 3  # the LSP limiter takes ~2 s to load; the chain outputs silence until then
+wpctl set-volume "$id" 1.0; wpctl set-mute "$id" 0  # WirePlumber restores a saved mute by name
+[[ -z $props ]] || pw-cli s "$id" Props "{ params = [ $props ] }" >/dev/null
+sleep 0.3
+pw-record -P '{ node.autoconnect = false node.name = m60test_probe }' --format f32 --rate 96000 --channels 2 "$tmp/out.wav" & pids+=($!)
+sleep 0.5
+pw-link m60test_out:output_FL m60test_probe:input_FL; pw-link m60test_out:output_FR m60test_probe:input_FR
+pw-play --target m60test "$tmp/tone.wav"
+sleep 0.2
+kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; pids=()
+echo "tone $1 Hz at $lvl dBFS, pan $pan${props:+, params: $props}"
+python3 -I "$here/goertzel.py" "$tmp/out.wav" "$@"

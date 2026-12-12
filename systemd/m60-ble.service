@@ -1,0 +1,11 @@
+[Unit]
+Description=M60 knob follower (Edifier M60 volume over Bluetooth LE)
+After=m60-eq.service bluetooth.target
+
+[Service]
+ExecStart=%h/.config/omarchy/plugins/sabbir.m60-eq/bin/m60-ble
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=m60-eq.service

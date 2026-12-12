@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# m60-knob-calibrate [LEVEL_DB] [STEPS]: measure the knob curve (see m60-knob-calibrate.py).
+# Uses numpy from the system python, else a cached throwaway env via uv.
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+if python3 -c 'import numpy' 2>/dev/null; then
+  exec python3 -I "$here/m60-knob-calibrate.py" "$@"
+fi
+uv=$(command -v uv || ls "$HOME"/.local/bin/uv "$HOME"/.cargo/bin/uv "$HOME"/.local/share/mise/shims/uv 2>/dev/null | head -1) || true
+[[ -n $uv ]] || { echo "m60-knob-calibrate needs python-numpy or uv" >&2; exit 1; }
+exec "$uv" run -q --no-project --with numpy python3 -I "$here/m60-knob-calibrate.py" "$@"

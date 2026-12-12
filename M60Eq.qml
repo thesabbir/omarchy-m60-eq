@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Pipewire
@@ -67,6 +68,23 @@ Panel {
   property bool loudOn: false
   property int loudStrength: 70
   property var loudGains: [0, 0]
+  // The speaker's own volume (knob/remote), followed over Bluetooth LE by m60-ble.
+  property var knob: null
+  property bool vbOn: false
+  property int vbStrength: 50
+  property bool widthOn: false
+  property int widthAmount: 140
+  property bool protectOn: true
+  // Turning protection off takes a second click within 4 s (it guards the
+  // woofers against subsonic excursion and clipping).
+  property bool protectConfirm: false
+  Timer { id: protectConfirmTimer; interval: 4000; onTriggered: root.protectConfirm = false }
+  property bool hasLimiter: true
+  // Live spectrum of the EQ output (dBFS per log band), while the panel is open.
+  property var spectrum: []
+  readonly property string spectrumScript: decodeURIComponent(Qt.resolvedUrl("bin/m60-spectrum").toString().replace(/^file:\/\//, ""))
+  readonly property int spectrumBands: 72
+  readonly property string diagnoseScript: decodeURIComponent(Qt.resolvedUrl("bin/m60-diagnose").toString().replace(/^file:\/\//, ""))
   readonly property var loudDefs: [
     { type: "lowshelf", freq: 100, q: 0.6 },
     { type: "highshelf", freq: 10000, q: 0.707 }
@@ -74,6 +92,7 @@ Panel {
 
   readonly property real maxDb: 12
   readonly property color accent: Commons.Color.accent
+  readonly property color urgent: Commons.Color.urgent
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
 
   PwObjectTracker { objects: [root.eqSink, root.subSink, root.btSink].filter(function(n) { return n !== null }) }
@@ -114,6 +133,11 @@ Panel {
     }
     if (g.rate) rows.push([strings.t("stats.graph"), [khz(g.rate) + "Hz", "q" + g.quantum, ms(g.quantum, g.rate), strings.tn("stats.xruns", g.xruns).arg(g.xruns)].join(" · ")])
     rows.push([strings.t("stats.dsp"), ["f32", strings.tn("stats.biquads", p.filters).arg(p.filters), strings.t("stats.preamp").arg(db(Number(p.preamp) || 0))].join(" · ")])
+    var fx = s.fx || {}, fxParts = []
+    if (fx.vbass !== null && fx.vbass !== undefined) fxParts.push(strings.t("stats.vbass").arg(fx.vbass))
+    if (fx.width !== null && fx.width !== undefined) fxParts.push(strings.t("stats.width").arg(fx.width))
+    if (fx.protect) fxParts.push(strings.t("stats.protect").arg(fx.hpf).arg(fx.limit))
+    if (fxParts.length) rows.push([strings.t("stats.fx"), fxParts.join(" · ")])
     if (Array.isArray(p.loudness) && (p.loudness[0] || p.loudness[1]))
       rows.push([strings.t("stats.loudness"), strings.t("stats.loudnessValue").arg(db(p.loudness[0])).arg(db(p.loudness[1])).arg(db(-(Number(p.volume_cut) || 0)))])
     if (d.open) {
@@ -132,6 +156,7 @@ Panel {
     runProc.running = true
   }
   function toggleEq() { if (!runProc.running) { eqOn = !eqOn; run([eqOn ? "on" : "off"]) } }
+  function setFeature(name, arg) { if (!runProc.running) run([name, String(arg)]) }
   function toggleLoudness() { if (!runProc.running) { loudOn = !loudOn; run(["loudness", loudOn ? "on" : "off"]) } }
   function setGain(i, v) {
     if (i < 0 || i >= gains.length) return
@@ -177,10 +202,10 @@ Panel {
   readonly property bool loudActive: eqOn && loudOn && (loudGains[0] !== 0 || loudGains[1] !== 0)
 
   Component.onCompleted: refresh()
-  onOpenedChanged: if (opened) { refresh(); refreshSub(); refreshStats() }
+  onOpenedChanged: { protectConfirm = false; if (opened) { refresh(); refreshSub(); refreshStats() } }
 
   // Signal-path details refresh only while the panel is open.
-  Timer { interval: 2000; repeat: true; running: root.opened; onTriggered: root.refreshStats() }
+  Timer { interval: 2000; repeat: true; running: root.opened; onTriggered: { root.refreshStats(); if (root.knob !== null && !strengthApply.running && !vbApply.running && !widthApply.running) root.refresh() } }
   Process {
     id: statsProc
     command: [root.script, "stats"]
@@ -249,6 +274,25 @@ Panel {
           root.loudStrength = Math.max(0, Math.min(100, Math.round(Number(l.strength) || 0)))
           root.loudGains = [Math.max(0, Math.min(12, Number(l.bass) || 0)), Math.max(0, Math.min(12, Number(l.treble) || 0))]
         }
+        if (s.knob && typeof s.knob === "object") {
+          var kmax = Math.max(1, Math.min(100, Math.round(Number(s.knob.max) || 16)))
+          root.knob = { level: Math.max(0, Math.min(kmax, Math.round(Number(s.knob.level) || 0))), max: kmax,
+                        connected: s.knob.connected === true, db: Math.max(-200, Math.min(0, Number(s.knob.db) || 0)) }
+        } else {
+          root.knob = null
+        }
+        if (s.vbass && typeof s.vbass === "object") {
+          root.vbOn = s.vbass.enabled === true
+          root.vbStrength = Math.max(0, Math.min(100, Math.round(Number(s.vbass.strength) || 0)))
+        }
+        if (s.width && typeof s.width === "object") {
+          root.widthOn = s.width.enabled === true
+          root.widthAmount = Math.max(100, Math.min(200, Math.round(Number(s.width.amount) || 100)))
+        }
+        if (s.protect && typeof s.protect === "object") {
+          root.protectOn = s.protect.enabled === true
+          root.hasLimiter = s.protect.limiter !== false
+        }
       }
     }
   }
@@ -264,6 +308,27 @@ Panel {
     interval: 90
     onTriggered: Quickshell.execDetached([root.script, "gains"].concat(root.gains.map(String)))
   }
+  Timer { id: vbApply; interval: 120; onTriggered: root.setFeature("vbass", root.vbStrength) }
+  Timer { id: widthApply; interval: 120; onTriggered: root.setFeature("width", root.widthAmount) }
+
+  // Spectrum analyzer: runs only while the panel is open (bin/m60-spectrum
+  // taps the EQ output passively; it exits with the panel).
+  Process {
+    id: spectrumProc
+    running: root.opened && root.eqSink !== null
+    command: [root.spectrumScript, String(root.spectrumBands), "30"]
+    onRunningChanged: if (!running) root.spectrum = []
+    stdout: SplitParser {
+      onRead: function(line) {
+        var parts = String(line).trim().split(" ")
+        if (parts.length !== root.spectrumBands) return
+        var v = new Array(parts.length)
+        for (var i = 0; i < parts.length; i++) v[i] = Math.max(-100, Math.min(0, Number(parts[i]) || -100))
+        root.spectrum = v
+      }
+    }
+  }
+
   Timer {
     id: strengthApply
     interval: 120
@@ -389,6 +454,113 @@ Panel {
     }
   }
 
+  // A compact on/off + amount control: the fill shows the amount.
+  component EffectTile: Rectangle {
+    id: tile
+    property string title
+    property string note
+    property string valueText
+    property string tooltip
+    property bool checked: false
+    property bool adjustable: true
+    property bool interactive: true
+    property bool warning: false
+    property real amount: 1
+    signal toggled()
+    signal adjusted(real fraction)
+    signal stepped(int direction)
+    signal reset()
+    width: (parent.width - Style.space(8)) / 2
+    height: tileText.implicitHeight + Style.space(14)
+    radius: Style.cornerRadius
+    clip: true
+    color: tileMouse.containsMouse ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.05) : "transparent"
+    border.width: 1
+    border.color: tile.warning ? root.urgent
+      : tile.checked ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.8) : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.2)
+    Rectangle {
+      anchors.left: parent.left
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      anchors.margins: 1
+      radius: Math.max(0, parent.radius - 1)
+      width: (parent.width - 2) * (tile.checked ? (tile.adjustable ? Math.max(0.04, Math.min(1, tile.amount)) : 1) : 0)
+      color: tile.warning ? Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.18) : Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2)
+      Behavior on width { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+    }
+    Column {
+      id: tileText
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.margins: Style.space(9)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(1)
+      Item {
+        width: parent.width
+        height: tileTitle.implicitHeight
+        Text {
+          id: tileTitle
+          anchors.left: parent.left
+          anchors.right: tileValue.left
+          anchors.rightMargin: Style.space(6)
+          textFormat: Text.PlainText
+          text: tile.title
+          color: root.fg
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.bold: true
+          elide: Text.ElideRight
+        }
+        Text {
+          id: tileValue
+          anchors.right: parent.right
+          anchors.baseline: tileTitle.baseline
+          textFormat: Text.PlainText
+          text: tile.valueText
+          color: root.fg
+          opacity: tile.checked ? 0.9 : 0.5
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+      }
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: tile.note
+        color: root.fg
+        opacity: 0.5
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.caption - 1
+        elide: Text.ElideRight
+      }
+    }
+    MouseArea {
+      id: tileMouse
+      anchors.fill: parent
+      enabled: tile.interactive
+      hoverEnabled: true
+      acceptedButtons: Qt.LeftButton | Qt.RightButton
+      cursorShape: tile.adjustable ? Qt.SizeHorCursor : Qt.PointingHandCursor
+      property real pressX: 0
+      property bool dragging: false
+      onPressed: function(m) { pressX = m.x; dragging = false }
+      onPositionChanged: function(m) {
+        if (!pressed || !tile.adjustable || (pressedButtons & Qt.LeftButton) === 0) return
+        if (!dragging && Math.abs(m.x - pressX) > Style.space(5)) dragging = true
+        if (dragging) tile.adjusted(Math.max(0, Math.min(1, m.x / width)))
+      }
+      onReleased: function(m) {
+        if (m.button === Qt.RightButton) { if (tile.adjustable) tile.reset() }
+        else if (!dragging) tile.toggled()
+        dragging = false
+      }
+      onWheel: function(w) { if (tile.adjustable && w.angleDelta.y !== 0) tile.stepped(w.angleDelta.y > 0 ? 1 : -1) }
+    }
+    QQC.ToolTip.visible: tile.tooltip !== "" && tileMouse.containsMouse && !tileMouse.pressed
+    QQC.ToolTip.delay: 700
+    QQC.ToolTip.text: tile.tooltip
+  }
+
   component SubSlider: Column {
     id: ss
     property string label
@@ -451,7 +623,7 @@ Panel {
           Column {
             id: titleCol
             anchors.left: parent.left
-            anchors.right: powerSwitch.left
+            anchors.right: diagnoseButton.left
             anchors.rightMargin: Style.space(10)
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
@@ -464,6 +636,22 @@ Panel {
                 : !root.eqOn ? strings.t("status.off")
                 : root.presetLabel(root.preset)
             }
+          }
+          // Opens Claude Code with this setup's audio-engineering skill and a
+          // snapshot of the current state (bin/m60-diagnose).
+          Button {
+            id: diagnoseButton
+            anchors.right: powerSwitch.left
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            text: strings.t("diagnose")
+            iconText: "󰓙"
+            bordered: true
+            foreground: root.fg
+            fontFamily: root.bar.fontFamily
+            fontSize: Style.font.caption
+            verticalPadding: Style.space(3)
+            onClicked: { Quickshell.execDetached([root.diagnoseScript]); root.close() }
           }
           ToggleSwitch {
             id: powerSwitch
@@ -509,6 +697,35 @@ Panel {
             height: graph.plotH
             radius: Style.space(6)
             color: Qt.alpha(root.fg, 0.04)
+          }
+
+          // Live spectrum, under the curve: log bands on the same 20 Hz-20 kHz
+          // axis, -80..0 dBFS bottom to top (its own scale, not the EQ's dB).
+          Canvas {
+            id: spectrumCanvas
+            width: parent.width
+            height: graph.plotH
+            visible: root.spectrum.length > 0
+            readonly property real floorDb: -80
+            onPaint: {
+              var ctx = getContext("2d")
+              ctx.reset()
+              var s = root.spectrum, n = s.length
+              if (!n) return
+              var w = width, h = height, gap = Math.max(1, w / n * 0.25), bw = w / n - gap
+              var c = root.accent
+              ctx.fillStyle = "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + "," + Math.round(c.b * 255) + ",0.22)"
+              for (var i = 0; i < n; i++) {
+                var t = Math.max(0, Math.min(1, (s[i] - floorDb) / -floorDb))
+                var bh = Math.max(0, t * (h - Style.space(4)))
+                if (bh < 1) continue
+                ctx.fillRect(i * (bw + gap) + gap / 2, h - bh, bw, bh)
+              }
+            }
+            Connections {
+              target: root
+              function onSpectrumChanged() { spectrumCanvas.requestPaint() }
+            }
           }
 
           Canvas {
@@ -729,6 +946,8 @@ Panel {
           spacing: Style.space(6)
           GroupHeader {
             title: strings.t("volume")
+            note: root.knob === null ? "" : (root.knob.connected ? strings.t("knob.note") : strings.t("knob.stale"))
+                    .arg(root.knob.level).arg(root.knob.max).arg(Commons.I18n.formatNumber(root.knob.db, 0))
             value: root.muted ? strings.t("muted") : root.pct(root.volume)
           }
           PanelSlider {
@@ -741,35 +960,91 @@ Panel {
           }
         }
 
-        // Loudness compensation.
+        // Enhancements as four compact tiles: click switches one, dragging
+        // across it (or scrolling) sets its amount, right-click resets it. The
+        // tile fills to its amount, so every setting stays visible.
         Column {
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Style.space(6)
           opacity: root.eqOn ? 1 : 0.5
-          GroupHeader {
-            title: strings.t("loudness")
-            note: !root.loudOn ? strings.t("loudness.off")
-              : !root.eqOn ? strings.t("status.off")
-              : strings.t("loudness.now").arg(root.db(root.loudGains[0])).arg(root.db(root.loudGains[1]))
-            switchable: true
-            checked: root.loudOn
-            busy: root.busy
-            interactive: !root.busy
-            onToggled: root.toggleLoudness()
+          PanelSectionHeader {
+            width: parent.width
+            text: strings.t("enhance")
+            foreground: root.fg
+            fontFamily: root.bar.fontFamily
           }
-          SubSlider {
-            visible: root.loudOn
-            label: strings.t("loudness.strength")
-            value: Commons.I18n.formatNumber(root.loudStrength, 0) + "%"
-            PanelSlider {
-              bar: root.bar
-              width: parent.width
-              value: root.loudStrength / 100
-              onMoved: function(v) {
-                root.loudStrength = Math.round(Math.max(0, Math.min(1, v)) * 20) * 5
-                strengthApply.restart()
+          Grid {
+            width: parent.width
+            columns: 2
+            spacing: Style.space(8)
+            EffectTile {
+              title: strings.t("loudness")
+              checked: root.loudOn
+              amount: root.loudStrength / 100
+              valueText: root.loudOn ? Commons.I18n.formatNumber(root.loudStrength, 0) + "%" : strings.t("off")
+              note: !root.loudOn ? strings.t("loudness.short")
+                : strings.t("loudness.tile").arg(root.db(root.loudGains[0])).arg(root.db(root.loudGains[1]))
+              tooltip: strings.t("loudness.tip")
+              interactive: !root.busy
+              onToggled: root.toggleLoudness()
+              onAdjusted: function(f) { root.loudOn = true; root.loudStrength = Math.round(f * 20) * 5; strengthApply.restart() }
+              onStepped: function(d) { root.loudOn = true; root.loudStrength = Math.max(0, Math.min(100, root.loudStrength + d * 5)); strengthApply.restart() }
+              onReset: { root.loudStrength = 70; strengthApply.restart() }
+            }
+            EffectTile {
+              title: strings.t("vbass")
+              checked: root.vbOn
+              amount: root.vbStrength / 100
+              valueText: root.vbOn ? Commons.I18n.formatNumber(root.vbStrength, 0) + "%" : strings.t("off")
+              note: strings.t("vbass.short")
+              tooltip: strings.t("vbass.note")
+              interactive: !root.busy
+              onToggled: { root.vbOn = !root.vbOn; root.setFeature("vbass", root.vbOn ? "on" : "off") }
+              onAdjusted: function(f) { root.vbOn = true; root.vbStrength = Math.round(f * 20) * 5; vbApply.restart() }
+              onStepped: function(d) { root.vbOn = true; root.vbStrength = Math.max(0, Math.min(100, root.vbStrength + d * 5)); vbApply.restart() }
+              onReset: { root.vbStrength = 50; vbApply.restart() }
+            }
+            EffectTile {
+              title: strings.t("width")
+              checked: root.widthOn
+              amount: (root.widthAmount - 100) / 100
+              valueText: root.widthOn ? Commons.I18n.formatNumber(root.widthAmount, 0) + "%" : strings.t("off")
+              note: strings.t("width.short")
+              tooltip: strings.t("width.note")
+              interactive: !root.busy
+              onToggled: { root.widthOn = !root.widthOn; root.setFeature("width", root.widthOn ? "on" : "off") }
+              onAdjusted: function(f) { root.widthOn = true; root.widthAmount = 100 + Math.round(f * 20) * 5; widthApply.restart() }
+              onStepped: function(d) { root.widthOn = true; root.widthAmount = Math.max(100, Math.min(200, root.widthAmount + d * 5)); widthApply.restart() }
+              onReset: { root.widthAmount = 140; widthApply.restart() }
+            }
+            EffectTile {
+              title: strings.t("protect.short")
+              checked: root.protectOn
+              adjustable: false
+              warning: root.protectConfirm
+              valueText: root.protectConfirm ? strings.t("protect.confirmValue") : root.protectOn ? strings.t("on") : strings.t("off")
+              note: root.protectConfirm ? strings.t("protect.confirm")
+                : root.hasLimiter ? strings.t("protect.tile") : strings.t("protect.tileNoLimiter")
+              tooltip: root.protectConfirm ? "" : root.hasLimiter ? strings.t("protect.note") : strings.t("protect.nolimiter")
+              interactive: !root.busy
+              onToggled: {
+                if (root.protectOn && !root.protectConfirm) { root.protectConfirm = true; protectConfirmTimer.restart(); return }
+                root.protectConfirm = false
+                protectConfirmTimer.stop()
+                root.protectOn = !root.protectOn
+                root.setFeature("protect", root.protectOn ? "on" : "off")
               }
             }
+          }
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("enhance.hint")
+            color: root.fg
+            opacity: 0.4
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.font.caption - 1
+            elide: Text.ElideRight
           }
         }
 
@@ -849,19 +1124,19 @@ Panel {
         Rectangle {
           visible: root.statRows.length > 0
           width: parent.width
-          height: statGrid.implicitHeight + Style.space(14)
+          height: statGrid.implicitHeight + Style.space(22)
           radius: Style.space(6)
           color: Qt.alpha(root.fg, 0.035)
           Grid {
             id: statGrid
             readonly property real keyWidth: Style.space(46)
-            readonly property int size: Math.max(8, Style.font.caption - 1)
-            x: Style.space(8)
-            y: Style.space(7)
-            width: parent.width - Style.space(16)
+            readonly property int size: Math.max(7, Style.font.caption - 2)
+            x: Style.space(12)
+            y: Style.space(11)
+            width: parent.width - Style.space(24)
             columns: 2
-            columnSpacing: Style.space(8)
-            rowSpacing: Style.space(2)
+            columnSpacing: Style.space(12)
+            rowSpacing: Style.space(5)
             Repeater {
               model: root.statRows.length * 2
               Text {
@@ -877,6 +1152,7 @@ Panel {
                 font.family: root.bar ? root.bar.fontFamily : Style.font.family
                 font.pixelSize: statGrid.size
                 font.capitalization: isKey ? Font.AllLowercase : Font.MixedCase
+                font.letterSpacing: 0.3
               }
             }
           }

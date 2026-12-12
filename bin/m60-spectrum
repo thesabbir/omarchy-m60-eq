@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# m60-spectrum [BANDS] [FPS]: live post-EQ spectrum for the panel (see m60-spectrum.py).
+# Uses numpy from the system python, else a cached throwaway env via uv.
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+node=omarchy_speaker_tuning_m60_eq_output
+if python3 -c 'import numpy' 2>/dev/null; then
+  exec python3 -I "$here/m60-spectrum.py" "$node" "$@"
+fi
+uv=$(command -v uv || ls "$HOME"/.local/bin/uv "$HOME"/.cargo/bin/uv "$HOME"/.local/share/mise/shims/uv 2>/dev/null | head -1) || true
+[[ -n $uv ]] || { echo "m60-spectrum needs python-numpy or uv" >&2; exit 1; }
+exec "$uv" run -q --no-project --with numpy python3 -I "$here/m60-spectrum.py" "$node" "$@"

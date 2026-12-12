@@ -10,14 +10,25 @@
 #   m60-eq on|off|toggle       bypass the EQ (keeps your settings)
 #   m60-eq loudness [on|off|toggle|PCT]
 #                              volume-following bass/treble lift; PCT = strength 0-100
+#   m60-eq vbass [on|off|toggle|PCT]
+#                              virtual bass: harmonics of the deep bass; PCT = 0-100
+#   m60-eq width [on|off|toggle|PCT]
+#                              stereo width above 200 Hz; PCT = 100 (as is) to 200
+#   m60-eq protect [on|off|toggle]
+#                              30 Hz subsonic filter + -1 dBFS limiter
+#   m60-eq knob [N|up|down|calibrate]
+#                              the speaker's own volume (knob/remote), read and set
+#                              over Bluetooth LE by m60-ble.service; 0-16. calibrate
+#                              measures its real dB per step with the webcam mic
+#                              (quiet pink noise, ~20 s; nothing else playing)
 #   m60-eq json                state for the bar widget
 #   m60-eq stats               signal-path details (rates, formats, latency) as JSON
 #   m60-eq default             make "M60 EQ" the default output
 #
 # Changes apply live and are written to the PipeWire config so they survive
-# restarts. The preamp is cut by the curve's real peak, so boosts never clip.
-# Loudness boosts need no preamp: the sink volume is applied before the EQ and
-# the lift is always smaller than the volume cut, so it can't clip either.
+# restarts. The sink volume is applied before the EQ, so the preamp cuts only
+# what the boosts need at the current volume (none at normal listening levels);
+# the limiter catches the rest.
 set -euo pipefail
 
 # The M60's own output is given a media class that no sound menu lists
@@ -68,12 +79,42 @@ LOUD_QS=(0.6 0.707)
 LOUD_SLOPE=(0.35 0.1)
 LOUD_MAX=(8 3)
 
+# Extras, all tunable live:
+# - Virtual bass ("missing fundamental", as in MaxxBass or Asahi's Bankstown):
+#   bass below VB_FC is squared and divided by its own RMS envelope
+#   (x^2 / rms(x)): for a note that is a clean 2nd harmonic (cos^2 = (1 + cos 2wt)/2)
+#   whose level follows the note's linearly, without the sharp corners (and
+#   upper-harmonic grit) of a rectifier. It is kept to 80-250 Hz, where the
+#   M60's 3.5" woofers play cleanly, and mixed back in; the ear infers the
+#   fundamental the woofers can't move enough air for. The envelope is x^2
+#   through a 20 Hz LR4 low-pass (a ~15 ms attack), floored at -60 dBFS, and
+#   the ratio is clamped so a note's onset can't spike.
+# - Stereo width: mid/side, with only side content above WIDTH_HP scaled, so
+#   bass stays centred and mono-safe. 100% = untouched.
+# - Protection: a subsonic high-pass at HPF_HZ (below the M60's port tuning,
+#   where cone excursion rises fast and nothing is audible) and a lookahead
+#   limiter at LIMIT_DB (LSP), which lets the preamp leave PROTECT_ALLOW dB of
+#   rare peaks to the limiter instead of cutting the level for them.
+VB_FC=100
+VB_MAX=1.0
+VB_ENV_HZ=20
+WIDTH_HP=200
+HPF_HZ=30
+LIMIT_DB=-1
+PROTECT_ALLOW=3
+LIMITER_URI=http://lsp-plug.in/plugins/lv2/limiter_stereo
+KNOB_STEP_DB=3
+have_limiter() { [[ -d /usr/lib/lv2/lsp-plugins.lv2 ]]; }
+
 load() {
-  G=(0 0 0 0 0); ON=1; LOUD=0; LOUD_PCT=70
+  G=(0 0 0 0 0); ON=1; LOUD=0; LOUD_PCT=70; VB=0; VB_PCT=50; WIDTH=0; WIDTH_PCT=140; PROTECT=1
   [[ -r $STATE_DIR/gains ]] && read -r -a G <"$STATE_DIR/gains" || true
   [[ -r $STATE_DIR/enabled ]] && ON=$(<"$STATE_DIR/enabled") || true
   [[ -r $STATE_DIR/loudness ]] && read -r LOUD LOUD_PCT <"$STATE_DIR/loudness" || true
-  LOUD_PCT=${LOUD_PCT:-70}
+  [[ -r $STATE_DIR/vbass ]] && read -r VB VB_PCT <"$STATE_DIR/vbass" || true
+  [[ -r $STATE_DIR/width ]] && read -r WIDTH WIDTH_PCT <"$STATE_DIR/width" || true
+  [[ -r $STATE_DIR/protect ]] && read -r PROTECT <"$STATE_DIR/protect" || true
+  LOUD_PCT=${LOUD_PCT:-70} VB_PCT=${VB_PCT:-50} WIDTH_PCT=${WIDTH_PCT:-140} PROTECT=${PROTECT:-1}
   PRESETS[custom]="0 0 0 0 0"
   if [[ -r $STATE_DIR/custom ]]; then
     PRESETS[custom]=$(<"$STATE_DIR/custom")
@@ -86,11 +127,35 @@ keep_custom() { mkdir -p "$STATE_DIR"; PRESETS[custom]="${G[*]}"; echo "${G[*]}"
 # Gains actually applied: the saved curve, or flat while bypassed.
 effective() { if [[ $ON == 1 ]]; then E=("${G[@]}"); else E=(0 0 0 0 0); fi; }
 
-# Volume cut ahead of the EQ in dB (0 at 100%, positive below): the EQ sink's
-# own volume, plus BT Sub's while it's on (it then holds the listening volume
-# and feeds the EQ at 100%).
+# Volume cut in dB (0 at 100%, positive below): the EQ sink's own volume, plus
+# BT Sub's while it's on (it then holds the listening volume and feeds the EQ at
+# 100%), plus the speaker's knob, which m60-ble follows over Bluetooth LE.
 volume_cut() {
-  awk -v a="$(sink_cut "$SINK")" -v b="$(sink_cut bt_sub)" 'BEGIN { printf "%.2f", a + b }'
+  awk -v a="$(sink_cut "$SINK")" -v b="$(sink_cut bt_sub)" -v k="$(knob_cut)" 'BEGIN { printf "%.2f", a + b + k }'
+}
+# The knob as "LEVEL MAX CONNECTED" (last known when the link is down), or empty.
+knob_state() {
+  local f="$STATE_DIR/knob" l m c
+  [[ -r $f ]] && read -r l m c <"$f" 2>/dev/null && [[ $l =~ ^[0-9]+$ && $m =~ ^[0-9]+$ ]] && ((m > 0 && l <= m)) || return 0
+  echo "$l $m ${c:-0}"
+}
+# The knob's cut in dB. Measured by `m60-eq knob calibrate` (knob-curve: "LEVEL
+# DB" lines; below the lowest measured level the last step's slope continues),
+# else KNOB_STEP_DB per click, a guess (Edifier doesn't publish the curve).
+knob_cut() {
+  local k curve=$STATE_DIR/knob-curve; k=$(knob_state); [[ -n $k ]] || { echo 0; return; }
+  [[ -r $curve ]] || curve=/dev/null
+  awk -v k="$k" -v s="$KNOB_STEP_DB" '
+    $1 ~ /^[0-9]+$/ && $2 ~ /^-?[0-9.]+$/ { db[$1 + 0] = $2 + 0; n++; if (lo == "" || $1 + 0 < lo) lo = $1 + 0 }
+    END {
+      split(k, K, " "); l = K[1]; m = K[2]
+      if (l == 0) c = 200
+      else if (!n) c = (m - l) * s
+      else if (l in db) c = -db[l]
+      else if (l < lo) { step = ((lo + 1) in db) ? db[lo + 1] - db[lo] : s; c = -db[lo] + (lo - l) * step }
+      else c = (m - l) * s
+      printf "%.2f", (c > 0 ? c : 0)
+    }' "$curve"
 }
 sink_cut() {
   pactl get-sink-volume "$1" 2>/dev/null | awk '
@@ -105,14 +170,22 @@ loud_gains() {
     BEGIN { split(s, S, " "); split(m, M, " ")
       for (i = 1; i <= 2; i++) { g = c * S[i] * p / 100; if (g > M[i]) g = M[i]; printf "%s%.1f", (i > 1 ? " " : ""), g } }'
 }
+# Live values of the extras ("off" values leave the signal untouched).
+vb_gain() { if [[ $ON == 1 && $VB == 1 ]]; then awk -v p="$VB_PCT" -v m="$VB_MAX" 'BEGIN{printf "%.3f", p / 100 * m}'; else echo 0; fi; }
+width_side() { if [[ $ON == 1 && $WIDTH == 1 ]]; then awk -v p="$WIDTH_PCT" 'BEGIN{printf "%.3f", p / 100 - 1}'; else echo 0; fi; }
+protect_on() { [[ $ON == 1 && $PROTECT == 1 ]] && echo 1 || echo 0; }
+hpf_freq() { [[ $(protect_on) == 1 ]] && echo "$HPF_HZ" || echo 5; }
 
-# Peak of the combined response (same RBJ biquads PipeWire uses), as a cut.
-preamp() {
-  awk -v t="${TYPES[*]}" -v f="${FREQS[*]}" -v q="${QS[*]}" -v g="${E[*]}" '
+# Peak boost of the EQ + loudness curve in dB (same RBJ biquads PipeWire uses).
+curve_peak() {
+  local L; read -r -a L <<<"$(loud_gains)"
+  awk -v t="${TYPES[*]} ${LOUD_TYPES[*]}" -v f="${FREQS[*]} ${LOUD_FREQS[*]}" -v q="${QS[*]} ${LOUD_QS[*]}" -v g="${E[*]} ${L[*]}" '
     function mag(type, f0, Q, db, w,   A, w0, al, k, s, b0, b1, b2, a0, a1, a2, br, bi, ar, ai) {
       A = 10 ^ (db / 40); w0 = 2 * 3.141592653589793 * f0 / 48000
       al = sin(w0) / (2 * Q); k = cos(w0); s = 2 * sqrt(A) * al
       if (type == "peaking") { b0 = 1 + al * A; b1 = -2 * k; b2 = 1 - al * A; a0 = 1 + al / A; a1 = -2 * k; a2 = 1 - al / A }
+      else if (type == "lowshelf") { b0 = A * ((A + 1) - (A - 1) * k + s); b1 = 2 * A * ((A - 1) - (A + 1) * k); b2 = A * ((A + 1) - (A - 1) * k - s)
+             a0 = (A + 1) + (A - 1) * k + s; a1 = -2 * ((A - 1) + (A + 1) * k); a2 = (A + 1) + (A - 1) * k - s }
       else { b0 = A * ((A + 1) + (A - 1) * k + s); b1 = -2 * A * ((A - 1) + (A + 1) * k); b2 = A * ((A + 1) + (A - 1) * k - s)
              a0 = (A + 1) - (A - 1) * k + s; a1 = 2 * ((A - 1) - (A + 1) * k); a2 = (A + 1) - (A - 1) * k - s }
       br = b0 + b1 * cos(w) + b2 * cos(2 * w); bi = -(b1 * sin(w) + b2 * sin(2 * w))
@@ -126,7 +199,21 @@ preamp() {
         for (j = 1; j <= n; j++) if (G[j] + 0 != 0) sum += mag(T[j], F[j], Q[j], G[j], w)
         if (sum > peak) peak = sum
       }
-      printf "%.2f", -peak
+      printf "%.2f", peak
+    }'
+}
+# Preamp in dB: only as much cut as the boosts need at this volume. The sink
+# volume is applied before the EQ, so a source at full scale reaches the EQ at
+# -cut dB; boosts up to the cut can't clip. With protection on, the limiter
+# takes the last PROTECT_ALLOW dB; without it, virtual bass and width get
+# headroom of their own.
+preamp() {
+  awk -v peak="$(curve_peak)" -v cut="$(volume_cut)" -v prot="$(protect_on)" -v allow="$PROTECT_ALLOW" \
+      -v vb="$(vb_gain)" -v ws="$(width_side)" '
+    BEGIN {
+      extra = prot ? -allow : 20 * log(1 + 0.45 * vb) / log(10) + 20 * log(1 + ws) / log(10)
+      need = peak + extra - cut
+      printf "%.2f", (need > 0 ? -need : 0)
     }'
 }
 mult() { awk -v d="$1" 'BEGIN{printf "%.6f", 10^(d/20)}'; }
@@ -141,24 +228,78 @@ preset_name() {
   echo custom
 }
 
+# Number of biquads in the graph (for stats).
+biquad_count() { echo $((2 * (1 + 6 + ${#NAMES[@]} + ${#LOUD_NAMES[@]}) + 1)); }
+
 save() {
   mkdir -p "${CONF%/*}" "$STATE_DIR"
   echo "${G[*]}" >"$STATE_DIR/gains"
   echo "$ON" >"$STATE_DIR/enabled"
   echo "$LOUD $LOUD_PCT" >"$STATE_DIR/loudness"
+  echo "$VB $VB_PCT" >"$STATE_DIR/vbass"
+  echo "$WIDTH $WIDTH_PCT" >"$STATE_DIR/width"
+  echo "$PROTECT" >"$STATE_DIR/protect"
   effective
-  local nodes="" links="" prev=pre i L
-  for i in "${!NAMES[@]}"; do
-    nodes+="          { type = builtin name = ${NAMES[i]} label = bq_${TYPES[i]} control = { \"Freq\" = ${FREQS[i]} \"Q\" = ${QS[i]} \"Gain\" = ${E[i]} } }"$'\n'
-    links+="          { output = \"$prev:Out\" input = \"${NAMES[i]}:In\" }"$'\n'
-    prev=${NAMES[i]}
-  done
+  local nodes="" links="" c i L prev vb ws pre last_l="" last_r="" out_l out_r
   read -r -a L <<<"$(loud_gains)"
-  for i in "${!LOUD_NAMES[@]}"; do
-    nodes+="          { type = builtin name = ${LOUD_NAMES[i]} label = bq_${LOUD_TYPES[i]} control = { \"Freq\" = ${LOUD_FREQS[i]} \"Q\" = ${LOUD_QS[i]} \"Gain\" = ${L[i]} } }"$'\n'
-    links+="          { output = \"$prev:Out\" input = \"${LOUD_NAMES[i]}:In\" }"$'\n'
-    prev=${LOUD_NAMES[i]}
+  vb=$(vb_gain); ws=$(width_side); pre=$(mult "$(preamp)")
+  node() { nodes+="          $1"$'\n'; }
+  link() { links+="          { output = \"$1\" input = \"$2\" }"$'\n'; }
+  bq() { node "{ type = builtin name = $1 label = bq_$2 control = { \"Freq\" = $3 \"Q\" = $4${5:+ \"Gain\" = $5} } }"; }
+  # Per channel: preamp -> subsonic -> virtual bass -> EQ bands -> loudness.
+  for c in l r; do
+    node "{ type = builtin name = pre_$c label = linear control = { \"Mult\" = $pre } }"
+    bq "hpf_$c" highpass "$(hpf_freq)" 0.5
+    link "pre_$c:Out" "hpf_$c:In"
+    bq "vlp1_$c" lowpass "$VB_FC" 0.707
+    bq "vlp2_$c" lowpass "$VB_FC" 0.707
+    node "{ type = builtin name = vsq_$c label = mult }"
+    bq "venv1_$c" lowpass "$VB_ENV_HZ" 0.707
+    bq "venv2_$c" lowpass "$VB_ENV_HZ" 0.707
+    node "{ type = builtin name = vfloor_$c label = linear control = { \"Mult\" = 1 \"Add\" = 0.000001 } }"
+    node "{ type = builtin name = vrms_$c label = sqrt }"
+    node "{ type = builtin name = vinv_$c label = recip }"
+    node "{ type = builtin name = vh_$c label = mult }"
+    node "{ type = builtin name = vclamp_$c label = clamp control = { \"Min\" = 0 \"Max\" = 2 } }"
+    bq "vhp_$c" highpass 80 0.707
+    bq "vlpo_$c" lowpass 250 0.707
+    node "{ type = builtin name = vb_$c label = mixer control = { \"Gain 1\" = 1 \"Gain 2\" = $vb } }"
+    link "hpf_$c:Out" "vlp1_$c:In"; link "vlp1_$c:Out" "vlp2_$c:In"
+    link "vlp2_$c:Out" "vsq_$c:In 1"; link "vlp2_$c:Out" "vsq_$c:In 2"
+    link "vsq_$c:Out" "venv1_$c:In"; link "venv1_$c:Out" "venv2_$c:In"; link "venv2_$c:Out" "vfloor_$c:In"
+    link "vfloor_$c:Out" "vrms_$c:In"; link "vrms_$c:Out" "vinv_$c:In"
+    link "vsq_$c:Out" "vh_$c:In 1"; link "vinv_$c:Out" "vh_$c:In 2"
+    link "vh_$c:Out" "vclamp_$c:In"; link "vclamp_$c:Out" "vhp_$c:In"; link "vhp_$c:Out" "vlpo_$c:In"
+    link "hpf_$c:Out" "vb_$c:In 1"; link "vlpo_$c:Out" "vb_$c:In 2"
+    prev=vb_$c
+    for i in "${!NAMES[@]}"; do
+      bq "${NAMES[i]}_$c" "${TYPES[i]}" "${FREQS[i]}" "${QS[i]}" "${E[i]}"
+      link "$prev:Out" "${NAMES[i]}_$c:In"; prev=${NAMES[i]}_$c
+    done
+    for i in "${!LOUD_NAMES[@]}"; do
+      bq "${LOUD_NAMES[i]}_$c" "${LOUD_TYPES[i]}" "${LOUD_FREQS[i]}" "${LOUD_QS[i]}" "${L[i]}"
+      link "$prev:Out" "${LOUD_NAMES[i]}_$c:In"; prev=${LOUD_NAMES[i]}_$c
+    done
+    if [[ $c == l ]]; then last_l=$prev; else last_r=$prev; fi
   done
+  # Stereo width: M = (L+R)/2, S = (L-R)/2, S' = S + w * highpass(S); L/R = M +/- S'.
+  node "{ type = builtin name = wmid label = mixer control = { \"Gain 1\" = 0.5 \"Gain 2\" = 0.5 } }"
+  node "{ type = builtin name = wside label = mixer control = { \"Gain 1\" = 0.5 \"Gain 2\" = -0.5 } }"
+  bq wshp highpass "$WIDTH_HP" 0.707
+  node "{ type = builtin name = wsw label = mixer control = { \"Gain 1\" = 1 \"Gain 2\" = $ws } }"
+  node "{ type = builtin name = wl label = mixer control = { \"Gain 1\" = 1 \"Gain 2\" = 1 } }"
+  node "{ type = builtin name = wr label = mixer control = { \"Gain 1\" = 1 \"Gain 2\" = -1 } }"
+  link "$last_l:Out" "wmid:In 1"; link "$last_r:Out" "wmid:In 2"
+  link "$last_l:Out" "wside:In 1"; link "$last_r:Out" "wside:In 2"
+  link "wside:Out" "wshp:In"; link "wside:Out" "wsw:In 1"; link "wshp:Out" "wsw:In 2"
+  link "wmid:Out" "wl:In 1"; link "wsw:Out" "wl:In 2"
+  link "wmid:Out" "wr:In 1"; link "wsw:Out" "wr:In 2"
+  out_l=wl:Out out_r=wr:Out
+  if have_limiter; then
+    node "{ type = lv2 name = lim plugin = \"$LIMITER_URI\" control = { enabled = $(protect_on) th = $(mult "$LIMIT_DB") boost = 0 alr = 0 } }"
+    link wl:Out lim:in_l; link wr:Out lim:in_r
+    out_l=lim:out_l out_r=lim:out_r
+  fi
   cat >"$CONF" <<EOF
 # Generated by m60-eq; edit with \`m60-eq\`, not by hand.
 # Runs as its own process (m60-eq.service) so it can reload without
@@ -179,10 +320,11 @@ context.modules = [
       media.name = "Edifier M60 EQ"
       filter.graph = {
         nodes = [
-          { type = builtin name = pre label = linear control = { "Mult" = $(mult "$(preamp)") } }
 ${nodes}        ]
         links = [
 ${links}        ]
+        inputs = [ "pre_l:In" "pre_r:In" ]
+        outputs = [ "$out_l" "$out_r" ]
       }
       audio.channels = 2
       audio.position = [ FL FR ]
@@ -211,44 +353,110 @@ node_id() {
     | select(.info.props["node.name"] == $n and .info.props["m60eq.service"] == true) | .id] | first // empty'
 }
 
-apply_live() {
-  local id; id=$(node_id)
-  [[ -n $id ]] || { systemctl --user restart "$UNIT"; return; }
-  local params="\"pre:Mult\" $(mult "$(preamp)")" i
-  for i in "${!NAMES[@]}"; do
-    params+=" \"${NAMES[i]}:Gain\" ${E[i]}"
-  done
-  params+=" $(loud_params)"
-  pw-cli s "$id" Props "{ params = [ $params ] }" >/dev/null
-}
-
-loud_params() {
-  local L i out=""
+# Params that follow the volume: preamp and loudness shelves.
+dyn_params() {
+  local L i c out="" pre
   read -r -a L <<<"$(loud_gains)"
-  for i in "${!LOUD_NAMES[@]}"; do out+="\"${LOUD_NAMES[i]}:Gain\" ${L[i]} "; done
+  pre=$(mult "$(preamp)")
+  for c in l r; do
+    out+="\"pre_$c:Mult\" $pre "
+    for i in "${!LOUD_NAMES[@]}"; do out+="\"${LOUD_NAMES[i]}_$c:Gain\" ${L[i]} "; done
+  done
   echo "$out"
 }
 
-# Service helper: follow the sink volume and retune the loudness shelves.
+# Send control values to the EQ node ($1), gliding instead of jumping: gains
+# (dB, ":Gain") step at most 0.25 dB and linear factors (":Mult", mixer
+# "Gain N") at most 0.03 per step, a step every 25 ms (at most 12 steps, so
+# ~0.3 s), from the last values sent (kept in $RUN_DIR/live). Others (Freq,
+# lim:*) are set at once. Abrupt gain changes on a running biquad click.
+RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$UID}/m60-eq
+send_params() {
+  local id=$1 new=$2 line rc=0
+  mkdir -p "$RUN_DIR"; touch "$RUN_DIR/live"
+  while IFS= read -r line; do
+    if [[ $line == SLEEP ]]; then sleep 0.025; continue; fi
+    pw-cli s "$id" Props "{ params = [ $line ] }" >/dev/null 2>&1 || { rc=1; break; }
+  done < <(awk -v new="$new" -v cache="$RUN_DIR/live" '
+    BEGIN {
+      while ((getline l < cache) > 0) { split(l, kv, "\t"); old[kv[1]] = kv[2] }
+      close(cache)
+      n = split(new, a, "\"")
+      steps = 1
+      for (i = 2; i < n; i += 2) {
+        k = a[i]; v = a[i + 1]; gsub(/ /, "", v); if (v == "") continue
+        key[++m] = k; val[m] = v + 0; cur[k] = v
+        glide[m] = (k in old) && (k ~ /:Gain$/ || k ~ /:Mult$/ || k ~ /:Gain [0-9]$/)
+        if (glide[m]) {
+          d = val[m] - old[k]; if (d < 0) d = -d
+          s = int(d / (k ~ /:Gain$/ ? 0.25 : 0.03)) + 1; if (s > steps) steps = s
+        }
+      }
+      if (steps > 12) steps = 12
+      out = ""
+      for (j = 1; j <= m; j++) if (!glide[j]) out = out sprintf("\"%s\" %s ", key[j], val[j])
+      for (t = 1; t <= steps; t++) {
+        line = (t == 1 ? out : "")
+        for (j = 1; j <= m; j++) if (glide[j]) {
+          o = old[key[j]] + 0
+          line = line sprintf("\"%s\" %.6f ", key[j], o + (val[j] - o) * t / steps)
+        }
+        if (line != "") { if (t > 1) print "SLEEP"; print line }
+      }
+      for (k in old) if (!(k in cur)) cur[k] = old[k]
+      for (k in cur) printf "%s\t%s\n", k, cur[k] > (cache ".new")
+    }')
+  [[ -f $RUN_DIR/live.new ]] && mv -f "$RUN_DIR/live.new" "$RUN_DIR/live"
+  return $rc
+}
+
+apply_live() {
+  local id; id=$(node_id)
+  [[ -n $id ]] || { systemctl --user restart "$UNIT"; return; }
+  local params c i vb hz
+  vb=$(vb_gain); hz=$(hpf_freq)
+  params="$(dyn_params) \"wsw:Gain 2\" $(width_side)"
+  for c in l r; do
+    params+=" \"hpf_$c:Freq\" $hz \"vb_$c:Gain 2\" $vb"
+    for i in "${!NAMES[@]}"; do params+=" \"${NAMES[i]}_$c:Gain\" ${E[i]}"; done
+  done
+  # alr (automatic level regulation) off: it pulls sustained loud passages
+  # ~8 dB under the threshold; a plain peak limiter is what's wanted here.
+  have_limiter && params+=" \"lim:enabled\" $(protect_on) \"lim:alr\" 0"
+  send_params "$id" "$params"
+}
+
+# Service helper: follow the sink volume and retune the preamp and loudness.
 # Volume changes arrive as pulse "change on sink" events; bursts (scrolling)
-# are coalesced, and only changed gains are sent.
+# are coalesced, and only changed values are sent.
 LW_ID="" LW_LAST=""
 loud_apply() {
   local now
-  load
-  now=$(loud_gains)
+  load; effective
+  now=$(dyn_params)
   [[ $now == "$LW_LAST" ]] && return 0
   [[ -n $LW_ID ]] || LW_ID=$(node_id || true)
   [[ -n $LW_ID ]] || return 0
-  if pw-cli s "$LW_ID" Props "{ params = [ $(loud_params) ] }" >/dev/null 2>&1; then LW_LAST=$now; else LW_ID=""; fi
+  if send_params "$LW_ID" "$now"; then LW_LAST=$now; else LW_ID=""; fi
+}
+# Highest-quality resampling for every app stream (44.1/48 kHz -> 96 kHz). The
+# config files set it for new clients, but only after pipewire-pulse restarts,
+# which drops every app; a stream's resample.quality is also a live Prop.
+resample_streams() {
+  local id
+  for id in $(pw-dump 2>/dev/null | jq -r '.[] | select(.type == "PipeWire:Interface:Node"
+      and .info.props["media.class"] == "Stream/Output/Audio") | .id'); do
+    pw-cli s "$id" Props '{ params = [ "resample.quality" 10 ] }' >/dev/null 2>&1 || true
+  done
 }
 loud_watch() {
   local line
   while true; do
     # The EQ node may be new (service start, reload): resync before waiting.
     LW_ID="" LW_LAST=""
-    sleep 1; loud_apply
+    sleep 1; loud_apply; resample_streams
     pactl subscribe 2>/dev/null | while read -r line; do
+      [[ $line == *"'new' on sink-input"* ]] && { sleep 0.3; resample_streams; continue; }
       [[ $line == *"on sink #"* || $line == *"on server"* ]] || continue
       while read -r -t 0.05 line; do :; done
       loud_apply
@@ -258,7 +466,7 @@ loud_watch() {
 }
 
 # Band types/frequencies can't change live: reload the EQ process when they do.
-layout() { echo "${TYPES[*]}|${FREQS[*]}|${QS[*]}|${LOUD_TYPES[*]}|${LOUD_FREQS[*]}|${LOUD_QS[*]}"; }
+layout() { echo "stereo-v5|${TYPES[*]}|${FREQS[*]}|${QS[*]}|${LOUD_TYPES[*]}|${LOUD_FREQS[*]}|${LOUD_QS[*]}|$VB_FC|$WIDTH_HP|$HPF_HZ|$(have_limiter && echo lim)"; }
 # WirePlumber does not set up ports for a node whose class it doesn't manage,
 # so give the speaker its stereo ports, then link the EQ output to it.
 ensure_links() {
@@ -300,7 +508,7 @@ show() {
   for i in "${!NAMES[@]}"; do
     printf '%-9s %-15s %+5.1f dB\n' "${NAMES[i]}" "$(hz "${FREQS[i]}")$([[ ${TYPES[i]} == highshelf ]] && echo ' shelf')" "${G[i]}"
   done
-  printf '%-9s %-15s %+5.1f dB\n' preamp "(auto)" "$(preamp)"
+  printf '%-9s %-15s %+5.1f dB\n' preamp "(auto, at this volume)" "$(preamp)"
   echo "preset: $(preset_name)"
   local L; read -r -a L <<<"$(loud_gains)"
   if [[ $LOUD == 1 ]]; then
@@ -308,6 +516,9 @@ show() {
   else
     echo "loudness  off"
   fi
+  [[ $VB == 1 ]] && echo "vbass     on, ${VB_PCT}%" || echo "vbass     off"
+  [[ $WIDTH == 1 ]] && echo "width     on, ${WIDTH_PCT}%" || echo "width     off"
+  [[ $PROTECT == 1 ]] && echo "protect   on (${HPF_HZ} Hz high-pass, ${LIMIT_DB} dBFS limiter$(have_limiter || echo ', LSP plugins missing'))" || echo "protect   off"
 }
 
 json() {
@@ -320,8 +531,21 @@ json() {
   printf '],"presets":["%s"' "${PRESET_ORDER[0]}"
   for i in "${PRESET_ORDER[@]:1}"; do printf ',"%s"' "$i"; done
   local L; read -r -a L <<<"$(loud_gains)"
-  printf '],"loudness":{"enabled":%s,"strength":%s,"bass":%s,"treble":%s}}\n' \
+  printf '],"loudness":{"enabled":%s,"strength":%s,"bass":%s,"treble":%s}' \
     "$([[ $LOUD == 1 ]] && echo true || echo false)" "$LOUD_PCT" "${L[0]}" "${L[1]}"
+  printf ',"vbass":{"enabled":%s,"strength":%s},"width":{"enabled":%s,"amount":%s},"protect":{"enabled":%s,"limiter":%s}}\n' \
+    "$([[ $VB == 1 ]] && echo true || echo false)" "$VB_PCT" \
+    "$([[ $WIDTH == 1 ]] && echo true || echo false)" "$WIDTH_PCT" \
+    "$([[ $PROTECT == 1 ]] && echo true || echo false)" "$(have_limiter && echo true || echo false)" |
+    sed 's/}$//'
+  local k; k=$(knob_state)
+  if [[ -n $k ]]; then
+    read -r -a k <<<"$k"
+    printf ',"knob":{"level":%s,"max":%s,"connected":%s,"db":%s}}\n' "${k[0]}" "${k[1]}" \
+      "$([[ ${k[2]} == 1 ]] && echo true || echo false)" "$(awk -v c="$(knob_cut)" 'BEGIN{printf "%g", (c > 0 ? -c : 0)}')"
+  else
+    printf ',"knob":null}\n'
+  fi
 }
 
 # Resampler quality of the node named $1 (the app stream that gets resampled).
@@ -363,6 +587,9 @@ stats() {
     --arg resq "$(resample_quality "$(jq -r '.[0].name // empty' <<<"$feeds")")" \
     --arg preamp "$(effective; preamp)" \
     --arg loud "$(loud_gains)" --arg cut "$(volume_cut)" \
+    --argjson nbq "$(biquad_count)" --arg vb "$( (( ON && VB )) && echo "$VB_PCT")" \
+    --arg wd "$( (( ON && WIDTH )) && echo "$WIDTH_PCT")" --arg prot "$(protect_on)" \
+    --arg knob "$(knob_state)" --arg kcut "$(knob_cut)" \
     --argjson bt "$bt" --argjson bton "$bt_on" \
     --arg delay "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/bt-sub/delay" 2>/dev/null)" \
     --arg xo "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/bt-sub/crossover" 2>/dev/null)" '
@@ -376,9 +603,13 @@ stats() {
                   format: ($h.format // ""), rate: (($h.rate // "0") | split(" ")[0] | num),
                   channels: (($h.channels // "0") | num), period: (($h.period_size // "0") | num),
                   buffer: (($h.buffer_size // "0") | num) },
-        dsp: { precision: "32-bit float", filters: 7, preamp: ($preamp | num),
+        fx: { vbass: ($vb | tonumber? // null), width: ($wd | tonumber? // null),
+              protect: ($prot == "1"), hpf: '"$HPF_HZ"', limit: '"$LIMIT_DB"' },
+        dsp: { precision: "32-bit float", filters: $nbq, preamp: ($preamp | num),
                loudness: ($loud | split(" ") | map(num)), volume_cut: ($cut | num),
                resampler: ($resq | num) },
+        knob: ($knob | if . == "" then null else (split(" ") | map(num)) as $k
+               | { level: $k[0], max: $k[1], connected: ($k[2] == 1), db: (0 - ($kcut | num)) } end),
         btsub: (if $bt == null then null else ($bt + { on: $bton, delay: ($delay | num), crossover: ($xo | num) }) end)
       }'
 }
@@ -421,6 +652,21 @@ case ${1:-} in
   on) ON=1; commit ;;
   off) ON=0; commit ;;
   toggle) ON=$((1 - ON)); commit; [[ $ON == 1 ]] && echo "EQ on" || echo "EQ off" ;;
+  vbass | width | protect)
+    feat=$1
+    case $feat in vbass) var=VB pvar=VB_PCT lo=0 hi=100 ;; width) var=WIDTH pvar=WIDTH_PCT lo=100 hi=200 ;; *) var=PROTECT pvar="" ;; esac
+    case ${2:-} in
+      "") ;;
+      on) printf -v "$var" 1 ;;
+      off) printf -v "$var" 0 ;;
+      toggle) printf -v "$var" $((1 - ${!var})) ;;
+      *)
+        [[ -n $pvar && $2 =~ ^[0-9]+%?$ ]] || { echo "Usage: m60-eq $feat [on|off|toggle${pvar:+|$lo-$hi}]" >&2; exit 1; }
+        v=${2%\%}; ((v < lo)) && v=$lo; ((v > hi)) && v=$hi
+        printf -v "$pvar" %s "$v"; printf -v "$var" 1 ;;
+    esac
+    [[ -z ${2:-} ]] || commit
+    show | grep "^$feat " ;;
   loudness)
     case ${2:-} in
       "") ;;
@@ -433,14 +679,35 @@ case ${1:-} in
     esac
     [[ -z ${2:-} ]] || commit
     show | tail -1 ;;
+  knob)
+    case ${2:-} in
+      "") ;;
+      up | down) cmd=$2 ;;
+      calibrate) exec "$(dirname "$(realpath "$0")")/m60-knob-calibrate" "${@:3}" ;;
+      *) [[ $2 =~ ^[0-9]+$ ]] || { echo "Usage: m60-eq knob [0-16|up|down]" >&2; exit 1; }; cmd="set $2" ;;
+    esac
+    if [[ -n ${cmd:-} ]]; then
+      fifo=${XDG_RUNTIME_DIR:-/run/user/$UID}/m60-ble.cmd
+      systemctl --user -q is-active m60-ble && [[ -p $fifo ]] || { echo "m60-ble isn't running" >&2; exit 1; }
+      echo "$cmd" >"$fifo"; sleep 0.8
+    fi
+    k=$(knob_state)
+    if [[ -z $k ]]; then echo "knob      unknown (m60-ble hasn't reached the speaker)"
+    else read -r -a k <<<"$k"; printf 'knob      %s/%s (about -%s dB)%s\n' "${k[0]}" "${k[1]}" "$(knob_cut)" "$([[ ${k[2]} == 1 ]] || echo ', last known: not connected')"; fi ;;
+  _knob) LW_ID="" LW_LAST=""; loud_apply ;;
+  _conf) [[ -n ${2:-} ]] || exit 1; effective; CONF=$2; save ;;   # write the chain config elsewhere (tests)
   default)
     id=$(node_id); [[ -n $id ]] || { echo "\"M60 EQ\" isn't loaded" >&2; exit 1; }
     wpctl set-default "$id" && echo "Default output: Edifier M60 (EQ)" ;;
-  install) save; layout >"$STATE_DIR/layout"; systemctl --user enable "$UNIT" ;;
+  install)
+    save; layout >"$STATE_DIR/layout"; systemctl --user enable "$UNIT"
+    ln -sf "$(dirname "$(realpath "$0")")/../systemd/m60-ble.service" "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/m60-ble.service"
+    systemctl --user daemon-reload; systemctl --user enable m60-ble ;;
   reload) systemctl --user restart "$UNIT" ;;
   _run)
     # Service main process: host the EQ and keep it wired to the speaker, also
     # after WirePlumber recreates the speaker node (restart, USB replug).
+    rm -f "$RUN_DIR/live"   # a fresh node starts from the config's values
     pipewire -c "$CONF" &
     pid=$!
     loud_watch &
